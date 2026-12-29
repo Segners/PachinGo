@@ -64,7 +64,12 @@ func protectKey(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _, _ = windows.LocalFree(windows.Handle(uintptr(unsafe.Pointer(out.Data)))) }()
+	defer func() {
+		if out.Data != nil && out.Size > 0 {
+			clear(unsafe.Slice(out.Data, out.Size))
+		}
+		_, _ = windows.LocalFree(windows.Handle(uintptr(unsafe.Pointer(out.Data))))
+	}()
 	buf := make([]byte, out.Size)
 	copy(buf, unsafe.Slice(out.Data, out.Size))
 	return buf, nil
@@ -80,7 +85,12 @@ func unprotectKey(blob []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _, _ = windows.LocalFree(windows.Handle(uintptr(unsafe.Pointer(out.Data)))) }()
+	defer func() {
+		if out.Data != nil && out.Size > 0 {
+			clear(unsafe.Slice(out.Data, out.Size))
+		}
+		_, _ = windows.LocalFree(windows.Handle(uintptr(unsafe.Pointer(out.Data))))
+	}()
 	buf := make([]byte, out.Size)
 	copy(buf, unsafe.Slice(out.Data, out.Size))
 	if len(buf) != aesKeyLen {

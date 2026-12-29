@@ -51,6 +51,7 @@ func main() {
 	rootCmd.AddCommand(newVersionCmd())
 	rootCmd.AddCommand(newCheckCmd())
 	rootCmd.AddCommand(newRunCmd())
+	rootCmd.AddCommand(newRebootCmd())
 	rootCmd.AddCommand(newInventoryCmd())
 	rootCmd.AddCommand(newExportCmd())
 
@@ -128,6 +129,7 @@ func newCheckCmd() *cobra.Command {
 
 func newRunCmd() *cobra.Command {
 	var confirm bool
+	var securityOnly bool
 	cmd := &cobra.Command{
 		Use:   "run",
 		Short: "Applique les mises à jour sur le parc configuré",
@@ -139,23 +141,31 @@ func newRunCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			slog.Info("upgrade started", "config", cfgFile, "targets", len(cfg.EnabledTargets()))
+			actionName := "upgrade"
+			if securityOnly {
+				actionName = "upgrade_security"
+			}
+			slog.Info(actionName+" started", "config", cfgFile, "targets", len(cfg.EnabledTargets()), "security_only", securityOnly)
 			ctx, cancel := context.WithTimeout(context.Background(), cfg.SSH.CommandTimeout.Std()+10*time.Minute)
 			defer cancel()
 
-			results, err := executor.ApplyAll(ctx, cfg, nil, func(target, line string) {
-				slog.Info("upgrade", "target", target, "line", line)
+			runFn := executor.ApplyAll
+			if securityOnly {
+				runFn = executor.ApplySecurityAll
+			}
+			results, err := runFn(ctx, cfg, nil, func(target, line string) {
+				slog.Info(actionName, "target", target, "line", line)
 			})
 			if err != nil {
 				return err
 			}
 			for _, r := range results {
 				success := r.Error == ""
-				_ = al.Log("upgrade", r.Name, success, r.Error)
+				_ = al.Log(actionName, r.Name, success, r.Error)
 				if success {
-					slog.Info("upgrade ok", "target", r.Name, "reboot", r.RebootRequired)
+					slog.Info(actionName+" ok", "target", r.Name, "reboot", r.RebootRequired)
 				} else {
-					slog.Error("upgrade failed", "target", r.Name, "error", r.Error)
+					slog.Error(actionName+" failed", "target", r.Name, "error", r.Error)
 				}
 			}
 			enc := json.NewEncoder(os.Stdout)
@@ -164,6 +174,43 @@ func newRunCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&confirm, "confirm", false, "Confirme l'application des upgrades")
+	cmd.Flags().BoolVar(&securityOnly, "security-only", false, "Applique uniquement les mises à jour de sécurité")
+	return cmd
+}
+
+func newRebootCmd() *cobra.Command {
+	var confirm bool
+	var targets []string
+	cmd := &cobra.Command{
+		Use:   "reboot",
+		Short: "Redémarre proprement les cibles sélectionnées via SSH",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !confirm {
+				return fmt.Errorf("refus: ajoutez --confirm pour redémarrer les machines")
+			}
+			cfg, al, err := loadConfig()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), cfg.SSH.CommandTimeout.Std()+2*time.Minute)
+			defer cancel()
+			results, err := executor.RebootAll(ctx, cfg, targets, func(target, line string) {
+				slog.Info("reboot", "target", target, "line", line)
+			})
+			if err != nil {
+				return err
+			}
+			for _, r := range results {
+				success := r.Error == ""
+				_ = al.Log("reboot", r.Name, success, r.Error)
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(results)
+		},
+	}
+	cmd.Flags().BoolVar(&confirm, "confirm", false, "Confirme le redémarrage distant")
+	cmd.Flags().StringSliceVarP(&targets, "target", "t", nil, "Nom(s) de cible(s) à redémarrer (défaut: toutes activées)")
 	return cmd
 }
 
@@ -207,7 +254,7 @@ func newExportCmd() *cobra.Command {
 			if outPath == "" {
 				outPath = filepath.Join("exports", fmt.Sprintf("pachingo-%s.xlsx", time.Now().Format("20060102-150405")))
 			}
-			if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 				return err
 			}
 

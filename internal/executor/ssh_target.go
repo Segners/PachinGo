@@ -198,3 +198,37 @@ func ApplyAll(ctx context.Context, cfg *config.Config, names []string, log LogFu
 		return nil
 	})
 }
+
+// ApplySecurityAll applies only security updates on the selected targets.
+func ApplySecurityAll(ctx context.Context, cfg *config.Config, names []string, log LogFunc) ([]HostResult, error) {
+	return runPool(ctx, cfg, names, log, func(ctx context.Context, mgr *patch.Manager, hr *HostResult) error {
+		emit(log, hr.Name, "→ security upgrade ("+mgr.PackageManager()+")…")
+		if err := mgr.ApplySecurityUpdates(ctx); err != nil {
+			emit(log, hr.Name, "✗ "+err.Error())
+			return err
+		}
+		reboot, err := mgr.IsRebootRequired(ctx)
+		if err != nil {
+			hr.Error = fmt.Sprintf("security upgrade ok but reboot check failed: %v", err)
+			emit(log, hr.Name, "⚠ "+hr.Error)
+			return nil
+		}
+		hr.RebootRequired = reboot
+		emit(log, hr.Name, fmt.Sprintf("✓ security upgrade ok, reboot=%v", reboot))
+		return nil
+	})
+}
+
+// RebootAll triggers a graceful reboot on the selected targets.
+func RebootAll(ctx context.Context, cfg *config.Config, names []string, log LogFunc) ([]HostResult, error) {
+	return runPool(ctx, cfg, names, log, func(ctx context.Context, mgr *patch.Manager, hr *HostResult) error {
+		emit(log, hr.Name, "→ envoi de la commande de redémarrage…")
+		if err := mgr.Reboot(ctx); err != nil {
+			emit(log, hr.Name, "✗ "+err.Error())
+			return err
+		}
+		hr.RebootRequired = false
+		emit(log, hr.Name, "✓ redémarrage programmé (la machine va couper la session SSH)")
+		return nil
+	})
+}

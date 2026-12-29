@@ -2,13 +2,16 @@ package patch
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/Segners/PachinGo/internal/crypto"
 	"github.com/Segners/PachinGo/internal/sshx"
+	"golang.org/x/crypto/ssh"
 )
 
 // Update describes a pending package upgrade.
@@ -136,20 +139,25 @@ func (m *Manager) resolvePriv(ctx context.Context) error {
 			return
 		}
 
-		// Classic sudoer with password: use encrypted SSH/sudo password via sudo -S.
+		// Classic sudoer with password: prefer dedicated sudo_password_enc, fallback to password_enc.
 		t := m.client.Target()
-		if t.PasswordEnc == "" {
+		encSecret := t.SudoPasswordEnc
+		if encSecret == "" {
+			encSecret = t.PasswordEnc
+		}
+		if encSecret == "" {
 			m.privErr = fmt.Errorf(
-				"user %q is sudoer but needs a password — set the target password in the UI/config (password_enc), or configure NOPASSWD, or connect as root",
+				"user %q is sudoer but needs a password — set sudo_password_enc (or password_enc) on the target, configure NOPASSWD, or connect as root",
 				t.User,
 			)
 			return
 		}
-		pass, err := crypto.Decrypt(t.PasswordEnc)
+		pass, err := crypto.Decrypt(encSecret)
 		if err != nil {
 			m.privErr = fmt.Errorf("decrypt sudo password: %w", err)
 			return
 		}
+		m.client.AddRedactedSecret(pass)
 		probe, err := m.client.RunWithStdin(ctx, `sudo -S -p '' true >/dev/null 2>&1; echo EXIT:$?`, []byte(pass+"\n"))
 		if err != nil || !strings.Contains(probe, "EXIT:0") {
 			m.privErr = fmt.Errorf(
@@ -195,7 +203,7 @@ func (m *Manager) OSPrettyName(ctx context.Context) string {
 	return strings.TrimSpace(strings.ReplaceAll(out, "\r", ""))
 }
 
-// CheckUpdates lists pending package updates.
+// CheckUpdates lists pending package updates with security severity detection.
 func (m *Manager) CheckUpdates(ctx context.Context) ([]Update, error) {
 	switch m.pm {
 	case "apt":
@@ -207,10 +215,22 @@ func (m *Manager) CheckUpdates(ctx context.Context) ([]Update, error) {
 		return ParseAptUpgradable(out), nil
 	case "dnf":
 		out, err := m.runPrivileged(ctx, `dnf check-update -q || true`)
-		return ParseDnfCheckUpdate(out), errIfFatal(err, out)
+		updates := ParseDnfCheckUpdate(out)
+		if len(updates) > 0 {
+			if secOut, secErr := m.runPrivileged(ctx, `dnf updateinfo list security -q 2>/dev/null || true`); secErr == nil {
+				updates = MarkDnfSecurityAdvisories(updates, secOut)
+			}
+		}
+		return updates, errIfFatal(err, out)
 	case "yum":
 		out, err := m.runPrivileged(ctx, `yum check-update -q || true`)
-		return ParseDnfCheckUpdate(out), errIfFatal(err, out)
+		updates := ParseDnfCheckUpdate(out)
+		if len(updates) > 0 {
+			if secOut, secErr := m.runPrivileged(ctx, `yum updateinfo list security -q 2>/dev/null || true`); secErr == nil {
+				updates = MarkDnfSecurityAdvisories(updates, secOut)
+			}
+		}
+		return updates, errIfFatal(err, out)
 	case "apk":
 		_, _ = m.runPrivileged(ctx, `apk update -q`)
 		out, err := m.runPrivileged(ctx, `apk version -l '<' 2>/dev/null || true`)
@@ -232,6 +252,8 @@ func errIfFatal(err error, out string) error {
 	}
 	return err
 }
+
+var validPkgNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9+._-]{0,127}$`)
 
 // ApplyUpdates runs a full upgrade.
 func (m *Manager) ApplyUpdates(ctx context.Context) error {
@@ -258,6 +280,44 @@ func (m *Manager) ApplyUpdates(ctx context.Context) error {
 	return nil
 }
 
+// ApplySecurityUpdates applies only security-classified package updates when supported.
+func (m *Manager) ApplySecurityUpdates(ctx context.Context) error {
+	var script string
+	switch m.pm {
+	case "apt":
+		updates, err := m.CheckUpdates(ctx)
+		if err != nil {
+			return err
+		}
+		var secPkgs []string
+		for _, u := range updates {
+			if u.Severity == "security" && validPkgNameRe.MatchString(u.Package) {
+				secPkgs = append(secPkgs, sshx.ShellQuote(u.Package))
+			}
+		}
+		if len(secPkgs) == 0 {
+			return nil
+		}
+		script = `set -e; export DEBIAN_FRONTEND=noninteractive; ` +
+			`apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install --only-upgrade -- ` +
+			strings.Join(secPkgs, " ")
+	case "dnf":
+		script = `dnf upgrade --security -y`
+	case "yum":
+		script = `yum update --security -y`
+	case "apk":
+		script = `apk update && apk upgrade`
+	default:
+		return fmt.Errorf("unknown package manager: %s", m.pm)
+	}
+
+	out, err := m.runPrivileged(ctx, script)
+	if err != nil {
+		return fmt.Errorf("security upgrade failed: %w\n%s%s", err, truncate(out, 4000), hintForApt(out, err))
+	}
+	return nil
+}
+
 func hintForApt(out string, err error) string {
 	lower := strings.ToLower(out + " " + err.Error())
 	switch {
@@ -272,29 +332,60 @@ func hintForApt(out string, err error) string {
 	}
 }
 
-// IsRebootRequired reports whether a reboot is needed.
+// IsRebootRequired reports whether a reboot is needed post-patching.
 func (m *Manager) IsRebootRequired(ctx context.Context) (bool, error) {
 	switch m.pm {
 	case "apt":
-		out, err := m.client.Run(ctx, `test -f /var/run/reboot-required && echo yes || echo no`)
+		out, err := m.client.Run(ctx, `(test -f /var/run/reboot-required || test -f /run/reboot-required) && echo yes || echo no`)
 		if err != nil {
 			return false, err
 		}
 		return strings.TrimSpace(strings.ReplaceAll(out, "\r", "")) == "yes", nil
 	case "dnf", "yum":
-		out, err := m.runPrivileged(ctx, `needs-restarting -r >/dev/null 2>&1; echo $?`)
+		script := `
+if command -v needs-restarting >/dev/null 2>&1; then
+  needs-restarting -r >/dev/null 2>&1
+  rc=$?
+  [ "$rc" -eq 1 ] && echo yes || echo no
+else
+  cur=$(uname -r 2>/dev/null)
+  latest=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -n 1)
+  if [ -n "$cur" ] && [ -n "$latest" ] && [ "$cur" != "$latest" ]; then
+    echo yes
+  else
+    echo no
+  fi
+fi
+`
+		out, err := m.runPrivileged(ctx, script)
 		if err != nil {
 			return false, nil
 		}
-		return strings.TrimSpace(strings.ReplaceAll(out, "\r", "")) == "1", nil
+		return strings.TrimSpace(strings.ReplaceAll(out, "\r", "")) == "yes", nil
 	default:
 		return false, nil
 	}
 }
 
-var aptLine = regexp.MustCompile(`^([^\s/]+)/[^\s]+\s+(\S+)\s+\S+\s+\[upgradable from:\s*([^\]]+)\]`)
+// Reboot triggers an asynchronous graceful system reboot over SSH.
+// Because sshd may terminate the connection immediately on shutdown, an abrupt EOF
+// or missing exit status after issuing the command is treated as an accepted reboot trigger.
+func (m *Manager) Reboot(ctx context.Context) error {
+	script := `nohup /bin/sh -c 'sleep 1; (systemctl reboot || /sbin/shutdown -r now || /sbin/reboot || reboot)' >/dev/null 2>&1 & echo PACHINGO_REBOOT_SCHEDULED`
+	out, err := m.runPrivileged(ctx, script)
+	if err == nil || strings.Contains(out, "PACHINGO_REBOOT_SCHEDULED") {
+		return nil
+	}
+	var exitMissing *ssh.ExitMissingError
+	if errors.As(err, &exitMissing) || errors.Is(err, io.EOF) {
+		return nil
+	}
+	return fmt.Errorf("reboot failed: %w\n%s", err, truncate(out, 1000))
+}
 
-// ParseAptUpgradable parses `apt list --upgradable` output.
+var aptLine = regexp.MustCompile(`^([^\s/]+)/([^\s]+)\s+(\S+)\s+\S+\s+\[upgradable from:\s*([^\]]+)\]`)
+
+// ParseAptUpgradable parses `apt list --upgradable` output and classifies security pockets.
 func ParseAptUpgradable(out string) []Update {
 	var updates []Update
 	for _, line := range strings.Split(out, "\n") {
@@ -306,11 +397,15 @@ func ParseAptUpgradable(out string) []Update {
 		if m == nil {
 			continue
 		}
+		sev := "regular"
+		if strings.Contains(strings.ToLower(m[2]), "security") {
+			sev = "security"
+		}
 		updates = append(updates, Update{
 			Package:      m[1],
-			AvailableVer: m[2],
-			CurrentVer:   m[3],
-			Severity:     "unknown",
+			AvailableVer: m[3],
+			CurrentVer:   m[4],
+			Severity:     sev,
 		})
 	}
 	return updates
@@ -334,12 +429,39 @@ func ParseDnfCheckUpdate(out string) []Update {
 		if i := strings.LastIndex(pkg, "."); i > 0 {
 			pkg = pkg[:i]
 		}
+		sev := "regular"
+		if strings.Contains(strings.ToLower(m[3]), "security") {
+			sev = "security"
+		}
 		updates = append(updates, Update{
 			Package:      pkg,
 			AvailableVer: m[2],
 			CurrentVer:   "",
-			Severity:     "unknown",
+			Severity:     sev,
 		})
+	}
+	return updates
+}
+
+// MarkDnfSecurityAdvisories marks updates referenced in `dnf/yum updateinfo list security` output.
+func MarkDnfSecurityAdvisories(updates []Update, advisoryOut string) []Update {
+	if strings.TrimSpace(advisoryOut) == "" || len(updates) == 0 {
+		return updates
+	}
+	lines := strings.Split(strings.ReplaceAll(advisoryOut, "\r", ""), "\n")
+	for i := range updates {
+		prefix := updates[i].Package + "-"
+		for _, line := range lines {
+			fields := strings.Fields(line)
+			if len(fields) < 3 {
+				continue
+			}
+			nevra := fields[len(fields)-1]
+			if strings.HasPrefix(nevra, prefix) {
+				updates[i].Severity = "security"
+				break
+			}
+		}
 	}
 	return updates
 }
@@ -366,7 +488,7 @@ func ParseApkVersion(out string) []Update {
 			Package:      name,
 			CurrentVer:   strings.TrimPrefix(left, name+"-"),
 			AvailableVer: strings.TrimPrefix(right, name+"-"),
-			Severity:     "unknown",
+			Severity:     "regular",
 		})
 	}
 	return updates

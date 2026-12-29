@@ -8,13 +8,15 @@ before:
     - go mod tidy
 
 builds:
-  - id: pachingo-linux
+  - id: pachingo-cli
     main: ./cmd/pachingo
     binary: pachingo
     env:
       - CGO_ENABLED=0
     goos:
       - linux
+      - windows
+      - darwin
     goarch:
       - amd64
       - arm64
@@ -27,16 +29,40 @@ builds:
       - -X main.date={{.Date}}
 
 archives:
-  - formats: [tar.gz]
+  - id: cli-archive
+    ids:
+      - pachingo-cli
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - configs/config.example.yml
 
 checksum:
   name_template: "checksums.txt"
+  algorithm: sha256
 
 changelog:
-  use: github
+  use: git
   sort: asc
-  format: "{{ .Message }}"
+  groups:
+    - title: "Sécurité"
+      regexp: '(?i)^.*(sec|security|sécurité|hardening|cve).*$'
+      order: 0
+    - title: "Nouveautés"
+      regexp: '(?i)^.*(feat|add|nouveau|ajout).*$'
+      order: 1
+    - title: "Correctifs"
+      regexp: '(?i)^.*(fix|bug|corrig).*$'
+      order: 2
+    - title: "Autres changements"
+      order: 999
   filters:
     exclude:
       - '^Merge pull request'

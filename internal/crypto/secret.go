@@ -89,6 +89,7 @@ func Encrypt(plaintext string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
@@ -101,7 +102,9 @@ func Encrypt(plaintext string) (string, error) {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", err
 	}
-	out := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
+	plainBytes := []byte(plaintext)
+	defer clear(plainBytes)
+	out := gcm.Seal(nonce, nonce, plainBytes, nil)
 	return base64.StdEncoding.EncodeToString(out), nil
 }
 
@@ -111,6 +114,7 @@ func Decrypt(encoded string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(key)
 	raw, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", err
@@ -131,7 +135,9 @@ func Decrypt(encoded string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return string(plain), nil
+	res := string(plain)
+	clear(plain)
+	return res, nil
 }
 
 // Fingerprint returns a short hex fingerprint of the local key (for diagnostics).
@@ -140,6 +146,7 @@ func Fingerprint() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(key)
 	sum := sha256.Sum256(key)
 	return fmt.Sprintf("%x", sum[:8]), nil
 }
