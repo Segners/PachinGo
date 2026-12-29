@@ -63,6 +63,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -137,9 +138,14 @@ jobs:
             Push-Location desktop
             try {
               wails build -nsis -s
-              $inst = Get-ChildItem "build/bin/*installer*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($inst) {
-                Copy-Item $inst.FullName "../release-assets/PachinGo_${tag}_windows_amd64_installer.exe"
+              if ($LASTEXITCODE -eq 0) {
+                $inst = Get-ChildItem "build/bin/*installer*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($inst) {
+                  Copy-Item $inst.FullName "../release-assets/PachinGo_${tag}_windows_amd64_installer.exe"
+                }
+              } else {
+                Write-Warning "Build NSIS optionnel ignore (code $LASTEXITCODE) ; le zip portable reste publie."
+                $global:LASTEXITCODE = 0
               }
             } finally {
               Pop-Location
