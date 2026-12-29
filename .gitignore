@@ -27,10 +27,16 @@ go.work.sum
 # env file
 .env
 
-# Local PachinGo config & exports (keep example only)
+# Local PachinGo config, keys & exports (keep example only)
+bin/
 configs/config.yml
 exports/
+desktop/exports/
 *.xlsx
+*.key
+*.pem
+id_rsa*
+id_ed25519*
 
 # Editor/IDE
 # .idea/

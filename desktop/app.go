@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Segners/PachinGo/internal/audit"
@@ -12,18 +17,56 @@ import (
 	"github.com/Segners/PachinGo/internal/crypto"
 	"github.com/Segners/PachinGo/internal/executor"
 	"github.com/Segners/PachinGo/internal/inventory"
+	"github.com/Segners/PachinGo/internal/proxmox"
 	"github.com/Segners/PachinGo/internal/report"
+	"github.com/Segners/PachinGo/internal/sshx"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
+const (
+	maskedPasswordSentinel = "__ENCRYPTED__"
+	clearPasswordSentinel  = "__CLEAR__"
+)
+
+// TargetSecrets carries plaintext secret updates or explicit clear flags from the UI.
+type TargetSecrets struct {
+	SSHPassword        string `json:"ssh_password"`
+	SudoPassword       string `json:"sudo_password"`
+	KeyPassphrase      string `json:"key_passphrase"`
+	ClearSSHPassword   bool   `json:"clear_ssh_password"`
+	ClearSudoPassword  bool   `json:"clear_sudo_password"`
+	ClearKeyPassphrase bool   `json:"clear_key_passphrase"`
+}
+
+// GlobalSettings exposes global SSH, bastion, concurrency, and scan_roots options to the UI.
+type GlobalSettings struct {
+	Concurrency    int      `json:"concurrency"`
+	DefaultUser    string   `json:"default_user"`
+	DefaultPort    int      `json:"default_port"`
+	ConnectTimeout string   `json:"connect_timeout"`
+	CommandTimeout string   `json:"command_timeout"`
+	KnownHosts     string   `json:"known_hosts"`
+	DefaultKey     string   `json:"default_private_key"`
+	JumpHost       string   `json:"jump_host"`
+	JumpUser       string   `json:"jump_user"`
+	JumpPrivateKey string   `json:"jump_private_key"`
+	ScanRoots      []string `json:"scan_roots"`
+}
+
 // App is the Wails backend binding PachinGo core.
 type App struct {
-	ctx       context.Context
-	cfgPath   string
-	cfg       *config.Config
-	auditLog  *audit.Logger
-	lastCheck []executor.HostResult
-	lastInv   []inventory.HostInventory
+	mu             sync.Mutex
+	ctx            context.Context
+	cfgPath        string
+	cfg            *config.Config
+	auditLog       *audit.Logger
+	lastCheck      []executor.HostResult
+	lastInv        []inventory.HostInventory
+	lastExportPath string
+
+	opMu     sync.Mutex
+	opCancel context.CancelFunc
+	opSeq    uint64
 }
 
 // NewApp creates the application struct.
@@ -37,15 +80,28 @@ func defaultConfigPath() string {
 	if p := os.Getenv("PACHINGO_CONFIG"); p != "" {
 		return p
 	}
-	// Prefer repo configs/ next to cwd, else user config dir.
-	candidates := []string{
+	var roots []string
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		roots = append(roots, cwd)
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		roots = append(roots, filepath.Dir(exe))
+	}
+	rels := []string{
 		filepath.Join("configs", "config.yml"),
 		filepath.Join("..", "configs", "config.yml"),
+		filepath.Join("..", "..", "configs", "config.yml"),
+		filepath.Join("..", "..", "..", "configs", "config.yml"),
 	}
-	for _, c := range candidates {
-		if abs, err := filepath.Abs(c); err == nil {
-			if _, err := os.Stat(abs); err == nil {
-				return abs
+	for _, base := range roots {
+		for _, rel := range rels {
+			if abs, err := filepath.Abs(filepath.Join(base, rel)); err == nil {
+				if info, err := os.Stat(abs); err == nil && !info.IsDir() {
+					return abs
+				}
 			}
 		}
 	}
@@ -57,21 +113,27 @@ func defaultConfigPath() string {
 }
 
 func (a *App) startup(ctx context.Context) {
+	a.mu.Lock()
 	a.ctx = ctx
+	a.mu.Unlock()
 	al, err := audit.New("")
 	if err == nil {
+		a.mu.Lock()
 		a.auditLog = al
+		a.mu.Unlock()
 	}
-	_ = a.reloadConfig()
+	a.mu.Lock()
+	_ = a.reloadConfigLocked()
+	a.mu.Unlock()
 }
 
-func (a *App) reloadConfig() error {
+func (a *App) reloadConfigLocked() error {
 	cfg, err := config.Load(a.cfgPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			cfg = config.Default()
 			cfg.SetPath(a.cfgPath)
-			if mkErr := os.MkdirAll(filepath.Dir(a.cfgPath), 0o755); mkErr == nil {
+			if mkErr := os.MkdirAll(filepath.Dir(a.cfgPath), 0o700); mkErr == nil {
 				_ = cfg.Save(a.cfgPath)
 			}
 			a.cfg = cfg
@@ -83,108 +145,478 @@ func (a *App) reloadConfig() error {
 	return nil
 }
 
-func (a *App) ensureCfg() error {
+func (a *App) ensureCfgLocked() error {
 	if a.cfg == nil {
-		return a.reloadConfig()
+		return a.reloadConfigLocked()
 	}
 	return nil
 }
 
+func (a *App) snapshotCfg() (*config.Config, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.ensureCfgLocked(); err != nil {
+		return nil, err
+	}
+	cp := *a.cfg
+	cp.ScanRoots = append([]string(nil), a.cfg.ScanRoots...)
+	cp.Targets = append([]config.Target(nil), a.cfg.Targets...)
+	return &cp, nil
+}
+
+func (a *App) appCtx() context.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ctx == nil {
+		return context.Background()
+	}
+	return a.ctx
+}
+
+func (a *App) beginOp(timeout time.Duration) (context.Context, func()) {
+	ctx, cancel := context.WithTimeout(a.appCtx(), timeout)
+	a.opMu.Lock()
+	if a.opCancel != nil {
+		a.opCancel()
+	}
+	a.opSeq++
+	seq := a.opSeq
+	a.opCancel = cancel
+	a.opMu.Unlock()
+
+	finish := func() {
+		cancel()
+		a.opMu.Lock()
+		if a.opSeq == seq {
+			a.opCancel = nil
+		}
+		a.opMu.Unlock()
+	}
+	return ctx, finish
+}
+
+// CancelOperation cancels any running SSH check, upgrade, inventory scan, or export.
+func (a *App) CancelOperation() bool {
+	a.opMu.Lock()
+	cancel := a.opCancel
+	a.opCancel = nil
+	a.opMu.Unlock()
+	if cancel != nil {
+		cancel()
+		a.logAudit("cancel", "", true, "opération interrompue par l'opérateur")
+		return true
+	}
+	return false
+}
+
 func (a *App) logAudit(action, target string, success bool, detail string) {
-	if a.auditLog == nil {
+	a.mu.Lock()
+	al := a.auditLog
+	a.mu.Unlock()
+	if al == nil {
 		return
 	}
-	_ = a.auditLog.Log(action, target, success, detail)
+	_ = al.Log(action, target, success, detail)
+}
+
+func isUNCPath(p string) bool {
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`)
+}
+
+func validateYAMLFilePath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("chemin de configuration vide")
+	}
+	if isUNCPath(trimmed) {
+		return "", errors.New("chemins réseau UNC non autorisés")
+	}
+	ext := strings.ToLower(filepath.Ext(trimmed))
+	if ext != ".yml" && ext != ".yaml" {
+		return "", errors.New("le fichier de configuration doit avoir l'extension .yml ou .yaml")
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", err
+	}
+	if isUNCPath(abs) {
+		return "", errors.New("chemins réseau UNC non autorisés")
+	}
+	return abs, nil
 }
 
 // GetConfigPath returns the active config file path.
 func (a *App) GetConfigPath() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return a.cfgPath
 }
 
 // SetConfigPath switches the config file and reloads.
 func (a *App) SetConfigPath(path string) error {
-	a.cfgPath = path
-	return a.reloadConfig()
-}
-
-// ListTargets returns all configured targets.
-func (a *App) ListTargets() ([]config.Target, error) {
-	if err := a.ensureCfg(); err != nil {
-		return nil, err
-	}
-	return a.cfg.Targets, nil
-}
-
-// UpsertTarget creates or updates a target and saves YAML.
-func (a *App) UpsertTarget(t config.Target, passwordPlain string) error {
-	if err := a.ensureCfg(); err != nil {
+	abs, err := validateYAMLFilePath(path)
+	if err != nil {
 		return err
 	}
-	if passwordPlain != "" {
-		enc, err := crypto.Encrypt(passwordPlain)
+	a.mu.Lock()
+	prev := a.cfgPath
+	a.cfgPath = abs
+	if err := a.reloadConfigLocked(); err != nil {
+		a.cfgPath = prev
+		a.mu.Unlock()
+		a.logAudit("config_switch", "", false, err.Error())
+		return err
+	}
+	a.mu.Unlock()
+	a.logAudit("config_switch", "", true, abs)
+	return nil
+}
+
+// GetGlobalSettings returns global SSH, bastion, concurrency, and scan_roots settings.
+func (a *App) GetGlobalSettings() (GlobalSettings, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.ensureCfgLocked(); err != nil {
+		return GlobalSettings{}, err
+	}
+	c := a.cfg
+	return GlobalSettings{
+		Concurrency:    c.Concurrency,
+		DefaultUser:    c.SSH.DefaultUser,
+		DefaultPort:    c.SSH.DefaultPort,
+		ConnectTimeout: c.SSH.ConnectTimeout.Std().String(),
+		CommandTimeout: c.SSH.CommandTimeout.Std().String(),
+		KnownHosts:     c.SSH.KnownHosts,
+		DefaultKey:     c.SSH.DefaultKey,
+		JumpHost:       c.SSH.JumpHost,
+		JumpUser:       c.SSH.JumpUser,
+		JumpPrivateKey: c.SSH.JumpPrivateKey,
+		ScanRoots:      append([]string(nil), c.ScanRoots...),
+	}, nil
+}
+
+// SaveGlobalSettings validates and saves global SSH, bastion, concurrency, and scan_roots settings.
+func (a *App) SaveGlobalSettings(gs GlobalSettings) error {
+	connDur, err := time.ParseDuration(strings.TrimSpace(gs.ConnectTimeout))
+	if err != nil || connDur <= 0 {
+		return errors.New("connect_timeout invalide (ex. 10s)")
+	}
+	cmdDur, err := time.ParseDuration(strings.TrimSpace(gs.CommandTimeout))
+	if err != nil || cmdDur <= 0 {
+		return errors.New("command_timeout invalide (ex. 5m)")
+	}
+
+	a.mu.Lock()
+	if err := a.ensureCfgLocked(); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	cp := *a.cfg
+	cp.Concurrency = gs.Concurrency
+	cp.SSH.DefaultUser = strings.TrimSpace(gs.DefaultUser)
+	cp.SSH.DefaultPort = gs.DefaultPort
+	cp.SSH.ConnectTimeout = config.Duration(connDur)
+	cp.SSH.CommandTimeout = config.Duration(cmdDur)
+	cp.SSH.KnownHosts = strings.TrimSpace(gs.KnownHosts)
+	cp.SSH.DefaultKey = strings.TrimSpace(gs.DefaultKey)
+	cp.SSH.JumpHost = strings.TrimSpace(gs.JumpHost)
+	cp.SSH.JumpUser = strings.TrimSpace(gs.JumpUser)
+	cp.SSH.JumpPrivateKey = strings.TrimSpace(gs.JumpPrivateKey)
+	var cleanRoots []string
+	for _, r := range gs.ScanRoots {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			cleanRoots = append(cleanRoots, trimmed)
+		}
+	}
+	if len(cleanRoots) > 0 {
+		cp.ScanRoots = cleanRoots
+	}
+	if err := cp.Validate(); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	*a.cfg = cp
+	if err := a.cfg.Save(a.cfgPath); err != nil {
+		a.mu.Unlock()
+		a.logAudit("config_write", "global_ssh", false, err.Error())
+		return err
+	}
+	a.mu.Unlock()
+	a.logAudit("config_write", "global_ssh", true, "paramètres SSH / bastion mis à jour")
+	return nil
+}
+
+// ListTargets returns all configured targets with encrypted secrets masked.
+func (a *App) ListTargets() ([]config.Target, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.ensureCfgLocked(); err != nil {
+		return nil, err
+	}
+	masked := make([]config.Target, len(a.cfg.Targets))
+	for i, t := range a.cfg.Targets {
+		if t.PasswordEnc != "" {
+			t.PasswordEnc = maskedPasswordSentinel
+		}
+		if t.SudoPasswordEnc != "" {
+			t.SudoPasswordEnc = maskedPasswordSentinel
+		}
+		if t.KeyPassphraseEnc != "" {
+			t.KeyPassphraseEnc = maskedPasswordSentinel
+		}
+		if len(t.Tags) > 0 {
+			t.Tags = append([]string(nil), t.Tags...)
+		}
+		masked[i] = t
+	}
+	return masked, nil
+}
+
+// UpsertTarget creates or updates a target and saves YAML (legacy single-password compatibility).
+func (a *App) UpsertTarget(t config.Target, passwordPlain string) error {
+	return a.UpsertTargetWithSecrets(t, TargetSecrets{
+		SSHPassword:      passwordPlain,
+		ClearSSHPassword: t.PasswordEnc == clearPasswordSentinel,
+	})
+}
+
+// UpsertTargetWithSecrets creates or updates a target with independent SSH password, sudo secret, and key passphrase.
+func (a *App) UpsertTargetWithSecrets(t config.Target, secrets TargetSecrets) error {
+	a.mu.Lock()
+	if err := a.ensureCfgLocked(); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+
+	// Never accept raw ciphertext strings from the frontend bridge.
+	t.PasswordEnc = ""
+	t.SudoPasswordEnc = ""
+	t.KeyPassphraseEnc = ""
+
+	var notes []string
+	if !secrets.ClearSSHPassword && secrets.SSHPassword != "" {
+		enc, err := crypto.Encrypt(secrets.SSHPassword)
 		if err != nil {
+			a.mu.Unlock()
 			return err
 		}
 		t.PasswordEnc = enc
+		notes = append(notes, "ssh_pass")
 	}
+	if !secrets.ClearSudoPassword && secrets.SudoPassword != "" {
+		enc, err := crypto.Encrypt(secrets.SudoPassword)
+		if err != nil {
+			a.mu.Unlock()
+			return err
+		}
+		t.SudoPasswordEnc = enc
+		notes = append(notes, "sudo_pass")
+	}
+	if !secrets.ClearKeyPassphrase && secrets.KeyPassphrase != "" {
+		enc, err := crypto.Encrypt(secrets.KeyPassphrase)
+		if err != nil {
+			a.mu.Unlock()
+			return err
+		}
+		t.KeyPassphraseEnc = enc
+		notes = append(notes, "key_passphrase")
+	}
+
 	if err := a.cfg.UpsertTarget(t); err != nil {
+		a.mu.Unlock()
 		return err
 	}
+	if secrets.ClearSSHPassword {
+		a.cfg.ClearTargetPassword(t.Name)
+		notes = append(notes, "clear_ssh_pass")
+	}
+	if secrets.ClearSudoPassword {
+		a.cfg.ClearTargetSudoPassword(t.Name)
+		notes = append(notes, "clear_sudo_pass")
+	}
+	if secrets.ClearKeyPassphrase {
+		a.cfg.ClearTargetKeyPassphrase(t.Name)
+		notes = append(notes, "clear_key_passphrase")
+	}
 	if err := a.cfg.Save(a.cfgPath); err != nil {
+		a.mu.Unlock()
 		a.logAudit("config_write", t.Name, false, err.Error())
 		return err
 	}
-	a.logAudit("config_write", t.Name, true, "upsert")
+	a.mu.Unlock()
+
+	detail := "upsert"
+	if len(notes) > 0 {
+		detail = "upsert (" + strings.Join(notes, ", ") + ")"
+	}
+	a.logAudit("config_write", t.Name, true, detail)
 	return nil
 }
 
 // DeleteTarget removes a target and saves YAML.
 func (a *App) DeleteTarget(name string) error {
-	if err := a.ensureCfg(); err != nil {
+	a.mu.Lock()
+	if err := a.ensureCfgLocked(); err != nil {
+		a.mu.Unlock()
 		return err
 	}
 	if err := a.cfg.DeleteTarget(name); err != nil {
+		a.mu.Unlock()
 		return err
 	}
 	if err := a.cfg.Save(a.cfgPath); err != nil {
+		a.mu.Unlock()
 		a.logAudit("config_write", name, false, err.Error())
 		return err
 	}
+	a.mu.Unlock()
 	a.logAudit("config_write", name, true, "delete")
 	return nil
 }
 
-// CheckUpdates vérifie les mises à jour des cibles choisies.
-// names vide = toutes les cibles activées.
-func (a *App) CheckUpdates(names []string) ([]executor.HostResult, error) {
-	if err := a.ensureCfg(); err != nil {
-		return nil, err
+func (a *App) findTarget(cfg *config.Config, name string) (config.Target, error) {
+	for _, t := range cfg.Targets {
+		if strings.EqualFold(t.Name, strings.TrimSpace(name)) {
+			return t, nil
+		}
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, a.cfg.SSH.CommandTimeout.Std()+2*time.Minute)
-	defer cancel()
-	results, err := executor.CheckAll(ctx, a.cfg, names, a.emitPatchLog)
+	return config.Target{}, fmt.Errorf("cible introuvable: %s", name)
+}
+
+// ProbeTargetHostKey captures a target's SSH public key SHA-256 fingerprint before authentication.
+func (a *App) ProbeTargetHostKey(name string) (*sshx.HostKeyInfo, error) {
+	cfg, err := a.snapshotCfg()
 	if err != nil {
 		return nil, err
 	}
+	t, err := a.findTarget(cfg, name)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(a.appCtx(), 15*time.Second)
+	defer cancel()
+	return sshx.ProbeHostKey(ctx, cfg, t)
+}
+
+// TrustTargetHostKey verifies the server's SHA-256 fingerprint and writes it to known_hosts.
+func (a *App) TrustTargetHostKey(name, expectedFingerprint string, replaceOnMismatch bool) (*sshx.HostKeyInfo, error) {
+	cfg, err := a.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	t, err := a.findTarget(cfg, name)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(a.appCtx(), 15*time.Second)
+	defer cancel()
+	info, err := sshx.TrustHostKey(ctx, cfg, t, expectedFingerprint, replaceOnMismatch)
+	if err != nil {
+		a.logAudit("hostkey_trust", t.Name, false, err.Error())
+		return nil, err
+	}
+	action := "hostkey_trust"
+	if replaceOnMismatch {
+		action = "hostkey_rotate"
+	}
+	a.logAudit(action, t.Name, true, info.KeyType+" "+info.Fingerprint)
+	return info, nil
+}
+
+// DiscoverProxmox queries a Proxmox VE cluster using a read-only API Token.
+func (a *App) DiscoverProxmox(req proxmox.DiscoverRequest) ([]proxmox.Guest, error) {
+	ctx, finish := a.beginOp(45 * time.Second)
+	defer finish()
+	guests, err := proxmox.Discover(ctx, req)
+	if err != nil {
+		a.logAudit("proxmox_discover", req.BaseURL, false, err.Error())
+		return nil, err
+	}
+	a.logAudit("proxmox_discover", req.BaseURL, true, fmt.Sprintf("%d invité(s) découvert(s)", len(guests)))
+	return guests, nil
+}
+
+// ImportProxmoxTargets adds or updates discovered Proxmox VMs and LXCs in config.yml.
+func (a *App) ImportProxmoxTargets(guests []proxmox.Guest, sshUser, privateKey string) (int, error) {
+	a.mu.Lock()
+	if err := a.ensureCfgLocked(); err != nil {
+		a.mu.Unlock()
+		return 0, err
+	}
+	imported := 0
+	enabled := true
+	for _, g := range guests {
+		host := strings.TrimSpace(g.Host)
+		if host == "" {
+			continue
+		}
+		kind := config.KindVM
+		if strings.EqualFold(g.Kind, "lxc") {
+			kind = config.KindLXC
+		}
+		t := config.Target{
+			Name:       g.Name,
+			Kind:       kind,
+			Host:       host,
+			User:       strings.TrimSpace(sshUser),
+			Port:       22,
+			PrivateKey: strings.TrimSpace(privateKey),
+			Tags:       g.Tags,
+			Enabled:    &enabled,
+		}
+		if err := a.cfg.UpsertTarget(t); err != nil {
+			a.mu.Unlock()
+			return 0, err
+		}
+		imported++
+	}
+	if imported == 0 {
+		a.mu.Unlock()
+		return 0, errors.New("aucun hôte avec adresse IP valide à importer")
+	}
+	if err := a.cfg.Save(a.cfgPath); err != nil {
+		a.mu.Unlock()
+		a.logAudit("proxmox_import", "", false, err.Error())
+		return 0, err
+	}
+	a.mu.Unlock()
+	a.logAudit("proxmox_import", "", true, fmt.Sprintf("%d cible(s) importée(s)", imported))
+	return imported, nil
+}
+
+// CheckUpdates vérifie les mises à jour des cibles choisies.
+func (a *App) CheckUpdates(names []string) ([]executor.HostResult, error) {
+	cfg, err := a.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	ctx, finish := a.beginOp(cfg.SSH.CommandTimeout.Std() + 2*time.Minute)
+	defer finish()
+	results, err := executor.CheckAll(ctx, cfg, names, a.emitPatchLog)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
 	a.lastCheck = results
+	a.mu.Unlock()
 	for _, r := range results {
 		a.logAudit("check", r.Name, r.Error == "", r.Error)
 	}
 	return results, nil
 }
 
-// ApplyUpdates applique les upgrades des cibles choisies, après confirmation.
+// ApplyUpdates applique toutes les mises à jour des cibles choisies, après confirmation.
 func (a *App) ApplyUpdates(confirm bool, names []string) ([]executor.HostResult, error) {
 	if !confirm {
 		return nil, fmt.Errorf("confirmation required")
 	}
-	if err := a.ensureCfg(); err != nil {
+	cfg, err := a.snapshotCfg()
+	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, a.cfg.SSH.CommandTimeout.Std()+10*time.Minute)
-	defer cancel()
-	results, err := executor.ApplyAll(ctx, a.cfg, names, a.emitPatchLog)
+	ctx, finish := a.beginOp(cfg.SSH.CommandTimeout.Std() + 10*time.Minute)
+	defer finish()
+	results, err := executor.ApplyAll(ctx, cfg, names, a.emitPatchLog)
 	if err != nil {
 		return nil, err
 	}
@@ -194,102 +626,339 @@ func (a *App) ApplyUpdates(confirm bool, names []string) ([]executor.HostResult,
 	return results, nil
 }
 
+// ApplySecurityUpdates applique uniquement les correctifs de sécurité sur les cibles choisies.
+func (a *App) ApplySecurityUpdates(confirm bool, names []string) ([]executor.HostResult, error) {
+	if !confirm {
+		return nil, fmt.Errorf("confirmation required")
+	}
+	cfg, err := a.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	ctx, finish := a.beginOp(cfg.SSH.CommandTimeout.Std() + 10*time.Minute)
+	defer finish()
+	results, err := executor.ApplySecurityAll(ctx, cfg, names, a.emitPatchLog)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range results {
+		a.logAudit("upgrade_security", r.Name, r.Error == "", r.Error)
+	}
+	return results, nil
+}
+
+// RebootTargets redémarre proprement les cibles choisies après confirmation explicite.
+func (a *App) RebootTargets(confirm bool, names []string) ([]executor.HostResult, error) {
+	if !confirm {
+		return nil, fmt.Errorf("confirmation required")
+	}
+	cfg, err := a.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	ctx, finish := a.beginOp(cfg.SSH.ConnectTimeout.Std() + 2*time.Minute)
+	defer finish()
+	results, err := executor.RebootAll(ctx, cfg, names, a.emitPatchLog)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range results {
+		a.logAudit("reboot", r.Name, r.Error == "", r.Error)
+	}
+	return results, nil
+}
+
 func (a *App) emitPatchLog(target, line string) {
-	if a.ctx == nil {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
 		return
 	}
-	runtime.EventsEmit(a.ctx, "patch:log", map[string]string{
+	runtime.EventsEmit(ctx, "patch:log", map[string]string{
 		"target": target,
 		"line":   line,
 	})
 }
 
 // ScanInventory scanne les technos des cibles choisies.
-// names vide = toutes les cibles activées.
 func (a *App) ScanInventory(names []string) ([]inventory.HostInventory, error) {
-	if err := a.ensureCfg(); err != nil {
-		return nil, err
-	}
-	ctx, cancel := context.WithTimeout(a.ctx, a.cfg.SSH.CommandTimeout.Std()+5*time.Minute)
-	defer cancel()
-	results, err := inventory.ScanAll(ctx, a.cfg, names)
+	cfg, err := a.snapshotCfg()
 	if err != nil {
 		return nil, err
 	}
+	ctx, finish := a.beginOp(cfg.SSH.CommandTimeout.Std() + 5*time.Minute)
+	defer finish()
+	results, err := inventory.ScanAll(ctx, cfg, names)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
 	a.lastInv = results
+	a.mu.Unlock()
 	for _, r := range results {
 		a.logAudit("inventory", r.Name, r.Error == "", r.Error)
 	}
 	return results, nil
 }
 
-// ExportExcel writes an Excel report and returns the path.
+// findProjectRoot detects the PachinGo workspace root if running from source or build/bin.
+func findProjectRoot() string {
+	var bases []string
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		bases = append(bases, cwd)
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		bases = append(bases, filepath.Dir(exe))
+	}
+	ups := []string{".", "..", filepath.Join("..", ".."), filepath.Join("..", "..", "..")}
+	for _, b := range bases {
+		for _, up := range ups {
+			cand := filepath.Join(b, up)
+			if abs, err := filepath.Abs(cand); err == nil {
+				if info, err := os.Stat(filepath.Join(abs, "go.mod")); err == nil && !info.IsDir() {
+					return abs
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (a *App) exportsDir() string {
+	// 1. If inside the PachinGo project folder, always use <project>/exports (never AppData).
+	if root := findProjectRoot(); root != "" {
+		return filepath.Join(root, "exports")
+	}
+
+	// 2. If config is inside a configs/ directory, place exports/ next to it.
+	a.mu.Lock()
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+	cfgDir := filepath.Dir(cfgPath)
+	if strings.EqualFold(filepath.Base(cfgDir), "configs") {
+		if abs, err := filepath.Abs(filepath.Join(cfgDir, "..", "exports")); err == nil {
+			return abs
+		}
+	}
+
+	// 3. Standalone installed binary: use visible ~/Documents/PachinGo/Exports instead of hidden AppData.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		docs := filepath.Join(home, "Documents")
+		if info, err := os.Stat(docs); err == nil && info.IsDir() {
+			return filepath.Join(docs, "PachinGo", "Exports")
+		}
+		return filepath.Join(home, "PachinGo-Exports")
+	}
+
+	if abs, err := filepath.Abs("exports"); err == nil {
+		return abs
+	}
+	return "exports"
+}
+
+// GetExportsDir returns the default visible directory where Excel reports are saved.
+func (a *App) GetExportsDir() string {
+	return a.exportsDir()
+}
+
+// ExportExcel writes an Excel report into the default exports directory and returns its path.
 func (a *App) ExportExcel(withCheck bool) (string, error) {
-	if err := a.ensureCfg(); err != nil {
-		return "", err
-	}
-	dir := filepath.Join(filepath.Dir(a.cfgPath), "..", "exports")
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	// Prefer cwd/exports
-	if cwd, err := os.Getwd(); err == nil {
-		dir = filepath.Join(cwd, "exports")
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir := a.exportsDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, fmt.Sprintf("pachingo-%s.xlsx", time.Now().Format("20060102-150405")))
+	return a.writeExportToPath(path, withCheck)
+}
 
-	ctx, cancel := context.WithTimeout(a.ctx, a.cfg.SSH.CommandTimeout.Std()+10*time.Minute)
-	defer cancel()
+// ExportExcelAs opens a native Save File dialog so the user picks the exact destination folder and filename.
+func (a *App) ExportExcelAs(withCheck bool) (string, error) {
+	dir := a.exportsDir()
+	_ = os.MkdirAll(dir, 0o700)
+	defaultName := fmt.Sprintf("pachingo-%s.xlsx", time.Now().Format("20060102-150405"))
 
-	inv := a.lastInv
+	chosen, err := runtime.SaveFileDialog(a.appCtx(), runtime.SaveDialogOptions{
+		DefaultDirectory: dir,
+		DefaultFilename:  defaultName,
+		Title:            "Enregistrer le rapport Excel PachinGo",
+		Filters: []runtime.FileFilter{
+			{DisplayName: "Classeur Excel (*.xlsx)", Pattern: "*.xlsx"},
+		},
+	})
+	if err != nil || strings.TrimSpace(chosen) == "" {
+		return "", err
+	}
+	if !strings.EqualFold(filepath.Ext(chosen), ".xlsx") {
+		chosen += ".xlsx"
+	}
+	if err := os.MkdirAll(filepath.Dir(chosen), 0o700); err != nil {
+		return "", err
+	}
+	return a.writeExportToPath(chosen, withCheck)
+}
+
+func (a *App) writeExportToPath(path string, withCheck bool) (string, error) {
+	cfg, err := a.snapshotCfg()
+	if err != nil {
+		return "", err
+	}
+	ctx, finish := a.beginOp(cfg.SSH.CommandTimeout.Std() + 10*time.Minute)
+	defer finish()
+
+	a.mu.Lock()
+	inv := append([]inventory.HostInventory(nil), a.lastInv...)
+	checks := append([]executor.HostResult(nil), a.lastCheck...)
+	a.mu.Unlock()
+
 	if len(inv) == 0 {
-		scanned, err := inventory.ScanAll(ctx, a.cfg, nil)
+		scanned, err := inventory.ScanAll(ctx, cfg, nil)
 		if err != nil {
 			return "", err
 		}
 		inv = scanned
+		a.mu.Lock()
 		a.lastInv = inv
+		a.mu.Unlock()
 	}
-	checks := a.lastCheck
 	if withCheck && len(checks) == 0 {
-		checked, err := executor.CheckAll(ctx, a.cfg, nil, a.emitPatchLog)
+		checked, err := executor.CheckAll(ctx, cfg, nil, a.emitPatchLog)
 		if err != nil {
 			return "", err
 		}
 		checks = checked
+		a.mu.Lock()
 		a.lastCheck = checks
+		a.mu.Unlock()
+	}
+	if !withCheck {
+		checks = nil
 	}
 	if err := report.Export(path, inv, checks); err != nil {
 		a.logAudit("export", "", false, err.Error())
 		return "", err
 	}
+	if abs, absErr := filepath.Abs(path); absErr == nil {
+		path = abs
+	}
+	a.mu.Lock()
+	a.lastExportPath = path
+	a.mu.Unlock()
 	a.logAudit("export", "", true, path)
 	return path, nil
 }
 
 // GetAuditTail returns the last n audit events.
 func (a *App) GetAuditTail(n int) ([]audit.Event, error) {
-	if a.auditLog == nil {
+	a.mu.Lock()
+	al := a.auditLog
+	a.mu.Unlock()
+	if al == nil {
 		return nil, nil
 	}
 	if n <= 0 {
 		n = 50
 	}
-	return a.auditLog.Tail(n)
+	if n > 500 {
+		n = 500
+	}
+	return al.Tail(n)
 }
 
-// OpenPath opens a file or folder in the OS file manager.
+// OpenPath opens an exported report (.xlsx) or its exports folder using the native OS file manager / handler.
+// Note: Wails BrowserOpenURL blocks file:// URLs, so we launch explorer.exe / rundll32 / open / xdg-open directly
+// after strictly verifying the target belongs to exportsDir() or lastExportPath.
 func (a *App) OpenPath(path string) error {
-	runtime.BrowserOpenURL(a.ctx, "file:///"+filepath.ToSlash(path))
-	return nil
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return errors.New("chemin vide")
+	}
+	if isUNCPath(trimmed) {
+		return errors.New("chemins réseau UNC non autorisés")
+	}
+
+	// Ensure default exports dir exists on disk if user clicks "Ouvrir le dossier" before first export.
+	defaultExp := a.exportsDir()
+	if absTr, err := filepath.Abs(trimmed); err == nil && strings.EqualFold(filepath.Clean(absTr), filepath.Clean(defaultExp)) {
+		_ = os.MkdirAll(defaultExp, 0o700)
+	}
+
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("fichier ou dossier introuvable: %w", err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return err
+	}
+	resClean := filepath.Clean(resolved)
+
+	expDir := defaultExp
+	if realExp, err := filepath.EvalSymlinks(expDir); err == nil {
+		expDir = realExp
+	}
+	expClean := filepath.Clean(expDir)
+
+	a.mu.Lock()
+	lastExp := a.lastExportPath
+	a.mu.Unlock()
+	if lastExp != "" {
+		if realLast, err := filepath.EvalSymlinks(lastExp); err == nil {
+			lastExp = filepath.Clean(realLast)
+		} else {
+			lastExp = filepath.Clean(lastExp)
+		}
+	}
+
+	allowed := false
+	if info.IsDir() {
+		if strings.EqualFold(resClean, expClean) {
+			allowed = true
+		} else if lastExp != "" && strings.EqualFold(resClean, filepath.Dir(lastExp)) {
+			allowed = true
+		}
+	} else if strings.EqualFold(filepath.Ext(resClean), ".xlsx") {
+		if lastExp != "" && strings.EqualFold(resClean, lastExp) {
+			allowed = true
+		} else if rel, relErr := filepath.Rel(expClean, resClean); relErr == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			allowed = true
+		}
+	}
+
+	if !allowed {
+		return errors.New("ouverture refusée : seuls les rapports .xlsx générés et leur dossier d'exports sont autorisés")
+	}
+
+	return openNativeOSPath(resClean, info.IsDir())
+}
+
+func openNativeOSPath(cleanPath string, isDir bool) error {
+	var cmd *exec.Cmd
+	switch goruntime.GOOS {
+	case "windows":
+		if isDir {
+			cmd = exec.Command("explorer.exe", cleanPath)
+		} else {
+			cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", cleanPath)
+		}
+	case "darwin":
+		cmd = exec.Command("open", cleanPath)
+	default:
+		cmd = exec.Command("xdg-open", cleanPath)
+	}
+	return cmd.Start()
 }
 
 // SelectConfigFile opens a file dialog to pick a YAML config.
 func (a *App) SelectConfigFile() (string, error) {
-	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
+	path, err := runtime.OpenFileDialog(a.appCtx(), runtime.OpenDialogOptions{
 		Title: "Choisir config.yml",
 		Filters: []runtime.FileFilter{
 			{DisplayName: "YAML", Pattern: "*.yml;*.yaml"},
@@ -298,9 +967,8 @@ func (a *App) SelectConfigFile() (string, error) {
 	if err != nil || path == "" {
 		return "", err
 	}
-	a.cfgPath = path
-	if err := a.reloadConfig(); err != nil {
+	if err := a.SetConfigPath(path); err != nil {
 		return "", err
 	}
-	return path, nil
+	return a.GetConfigPath(), nil
 }

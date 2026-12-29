@@ -6,6 +6,13 @@
   "frontend:build": "npm run build",
   "frontend:dev:watcher": "npm run dev",
   "frontend:dev:serverUrl": "auto",
+  "info": {
+    "companyName": "Segners",
+    "productName": "PachinGo",
+    "productVersion": "1.0.0",
+    "copyright": "Copyright (c) Segners (GPL-3.0)",
+    "comments": "Patch management & inventaire SSH - VM / LXC"
+  },
   "author": {
     "name": "Dylan",
     "email": "125921410+Segners@users.noreply.github.com"

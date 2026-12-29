@@ -77,10 +77,15 @@ make build
 
 ## Desktop (Wails)
 
+Sous Windows, double-cliquez une fois sur **`build-pachingo.bat`** (ou lancez `.\scripts\build-desktop.ps1`) : cela compile l’exécutable natif autonome `desktop/build/bin/PachinGo.exe` (sans terminal) et crée automatiquement l’icône **PachinGo** sur votre **Bureau** et dans le **Menu Démarrer**.
+
+En ligne de commande :
+
 ```bash
 cd desktop
-wails dev      # développement
-wails build    # binaire desktop
+wails dev -s          # mode développement (-s évite le bug gcimporter de Wails CLI avec Go 1.26)
+wails build -clean -s # génère desktop/build/bin/PachinGo.exe
+wails build -nsis -s  # génère un installateur Windows Setup.exe (nécessite NSIS)
 ```
 
 Ou depuis la racine : `make desktop-dev` / `make desktop-build`.
@@ -89,11 +94,13 @@ Ou depuis la racine : `make desktop-dev` / `make desktop-build`.
 
 ## Sécurité
 
-- Auth SSH : clé / agent en priorité ; mot de passe uniquement via `password_enc` (AES-GCM, clé locale dans le dossier config utilisateur)
-- Vérification `known_hosts`
-- Upgrade CLI/UI uniquement avec confirmation explicite
-- Audit JSONL local des actions sensibles
-- Commandes distantes construites côté Go (pas d’entrée shell libre)
+- Auth SSH : clé (`0600`/`0400` vérifié sous Unix) / agent en priorité ; mot de passe uniquement via `password_enc` (AES-256-GCM, clé locale protégée par DPAPI Windows / trousseau Linux, effacement mémoire après usage)
+- Cryptographie SSH durcie : suites AEAD/CTR modernes (`chacha20-poly1305`, `aes256-gcm`, `curve25519-sha256`, `hmac-sha2-*-etm`) et vérification stricte `known_hosts`
+- Protection des flux distants : plafond mémoire 8 Mio par commande, filtrage des séquences d'échappement ANSI/OSC et masquage automatique des secrets `sudo -S`
+- Scan d'inventaire sans `eval` shell, limité aux fichiers réguliers (`256 Kio` max par manifeste)
+- Exports Excel protégés contre l'injection de formules (`=`, `+`, `@`, `-`) et écrits en permissions restreintes (`0600` / dossier `0700`)
+- Desktop Wails : Content-Security-Policy (CSP) stricte 100 % locale, masquage des chiffrés `password_enc` côté WebView et confinement de `OpenPath` au dossier d'exports
+- Upgrade CLI/UI uniquement avec confirmation explicite et journal d'audit JSONL local
 
 ## Architecture
 
@@ -128,8 +135,8 @@ configs/config.example.yml
 
 | Workflow | Déclencheur | Rôle |
 |----------|-------------|------|
-| [CI Pipeline](.github/workflows/ci.yml) | Push / PR | fmt, vet, lint, tests, build |
-| [Release](.github/workflows/release.yml) | Tag `v*.*.*` | GoReleaser |
+| [CI Pipeline](.github/workflows/ci.yml) | Push / PR (`main`, `dev`) | frontend build, `gofmt`, `go vet`, `golangci-lint`, tests `-race` (CLI + Desktop), builds multi-OS |
+| [Release](.github/workflows/release.yml) | Tag `v*.*.*` ou manuel | Validation tests, GoReleaser CLI (Linux/Windows/macOS), Desktop Windows (`.zip` + installateur NSIS) & Linux + SHA-256 |
 
 ```bash
 git tag v0.1.0

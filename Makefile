@@ -39,13 +39,13 @@ run: build
 	@echo "--> Running $(APP_NAME) dry-run..."
 	./$(BUILD_DIR)/$(APP_NAME) check --config configs/config.example.yml
 
-## desktop-dev: Lance le desktop Wails en mode live
+## desktop-dev: Lance le desktop Wails en mode live (-s contourne gcimporter sous Go 1.26+)
 desktop-dev:
-	cd desktop && wails dev
+	cd desktop && wails dev -s
 
-## desktop-build: Compile le desktop Wails
+## desktop-build: Compile le desktop Wails (-s contourne gcimporter sous Go 1.26+)
 desktop-build:
-	cd desktop && wails build
+	cd desktop && wails build -clean -s
 
 ## clean: Supprime les binaires et fichiers de coverage
 clean:

@@ -23,14 +23,16 @@ func main() {
 
 	// Create application with options
 	err := wails.Run(&options.App{
-		Title:  "PachinGo",
-		Width:  1200,
-		Height: 800,
+		Title:     "PachinGo",
+		Width:     1280,
+		Height:    840,
+		MinWidth:  960,
+		MinHeight: 640,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
 		// Fond clair aligné sur le logo (marine / cyan).
-		BackgroundColour: &options.RGBA{R: 243, G: 246, B: 250, A: 1},
+		BackgroundColour: &options.RGBA{R: 241, G: 245, B: 250, A: 1},
 		OnStartup:        app.startup,
 		// Windows : l'icône de l'exe vient de build/windows/icon.ico (généré depuis le logo).
 		Windows: &windows.Options{

@@ -3,12 +3,60 @@ name: Release Automation
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Test complet sans publication GitHub Release (snapshot)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Verify Format, Vet & Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
+
+      - name: Build Desktop Frontend
+        working-directory: desktop/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Check formatting
+        run: |
+          if [ -n "$(gofmt -l ./cmd ./internal ./desktop/*.go)" ]; then
+            echo "The following files need gofmt:"
+            gofmt -l ./cmd ./internal ./desktop/*.go
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./cmd/... ./internal/... ./desktop/...
+
+      - name: Run Unit Tests (with Race Detector)
+        run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./cmd/... ./internal/... ./desktop/...
+
   goreleaser:
+    name: Release CLI (Linux / Windows / macOS)
+    needs: verify
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout Code
@@ -27,6 +75,157 @@ jobs:
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --clean
+          args: ${{ startsWith(github.ref, 'refs/tags/v') && 'release --clean' || 'release --snapshot --clean' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  desktop-windows:
+    name: Build & Publish Desktop (Windows amd64)
+    needs: goreleaser
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
+
+      - name: Build Desktop Frontend
+        working-directory: desktop/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.13.0
+
+      - name: Build Windows Desktop Executable
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref }}".StartsWith("refs/tags/")) { "${{ github.ref_name }}" } else { "snapshot" }
+          Push-Location desktop
+          try {
+            wails build -clean -s
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path "build/bin/PachinGo.exe")) {
+              New-Item -ItemType Directory -Path "build/bin" -Force | Out-Null
+              go build -trimpath -tags "desktop,production" -ldflags "-s -w -H windowsgui" -o "build/bin/PachinGo.exe" .
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Pop-Location
+          }
+
+          New-Item -ItemType Directory -Path "release-assets/portable" -Force | Out-Null
+          Copy-Item "desktop/build/bin/PachinGo.exe" "release-assets/portable/PachinGo.exe"
+          Copy-Item "README.md", "LICENSE", "configs/config.example.yml" "release-assets/portable/"
+
+          $zipPath = "release-assets/PachinGo_${tag}_windows_amd64_desktop.zip"
+          Compress-Archive -Path "release-assets/portable/*" -DestinationPath $zipPath -Force
+
+          # Optional NSIS installer when makensis is available on the runner
+          if (Get-Command makensis -ErrorAction SilentlyContinue) {
+            Push-Location desktop
+            try {
+              wails build -nsis -s
+              $inst = Get-ChildItem "build/bin/*installer*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($inst) {
+                Copy-Item $inst.FullName "../release-assets/PachinGo_${tag}_windows_amd64_installer.exe"
+              }
+            } finally {
+              Pop-Location
+            }
+          }
+
+          $files = Get-ChildItem "release-assets" -File | Where-Object { $_.Extension -in ".zip", ".exe" }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $lines | Set-Content -Path "release-assets/PachinGo_${tag}_windows_amd64_desktop.sha256" -Encoding ascii
+
+      - name: Upload Windows Desktop Workflow Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: pachingo-desktop-windows
+          path: |
+            release-assets/*.zip
+            release-assets/*.exe
+            release-assets/*.sha256
+
+      - name: Attach Windows Desktop to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $assets = Get-ChildItem "release-assets" -File | Where-Object { $_.Extension -in ".zip", ".exe", ".sha256" }
+          gh release upload "${{ github.ref_name }}" $assets.FullName --clobber
+
+  desktop-linux:
+    name: Build & Publish Desktop (Linux amd64)
+    needs: goreleaser
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/frontend/package-lock.json
+
+      - name: Install Linux WebKit2GTK Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+
+      - name: Build Desktop Frontend
+        working-directory: desktop/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Linux Desktop Binary
+        run: |
+          TAG="${GITHUB_REF_NAME:-snapshot}"
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            TAG="snapshot"
+          fi
+          mkdir -p release-assets/linux-desktop
+          (cd desktop && go build -trimpath -tags "desktop,production,webkit2_41" -ldflags "-s -w" -o ../release-assets/linux-desktop/PachinGo .)
+          cp README.md LICENSE configs/config.example.yml release-assets/linux-desktop/
+          tar -czf "release-assets/PachinGo_${TAG}_linux_amd64_desktop.tar.gz" -C release-assets/linux-desktop .
+          (cd release-assets && sha256sum "PachinGo_${TAG}_linux_amd64_desktop.tar.gz" > "PachinGo_${TAG}_linux_amd64_desktop.sha256")
+
+      - name: Upload Linux Desktop Workflow Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: pachingo-desktop-linux
+          path: |
+            release-assets/*.tar.gz
+            release-assets/*.sha256
+
+      - name: Attach Linux Desktop to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ github.ref_name }}" release-assets/*.tar.gz release-assets/*.sha256 --clobber

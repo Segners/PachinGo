@@ -49,3 +49,31 @@ musl-1.2.4-r2 < musl-1.2.5-r0
 		t.Fatalf("%+v", updates[0])
 	}
 }
+
+func TestSecuritySeverityClassification(t *testing.T) {
+	aptOut := `Listing...
+openssl/noble-security,noble-updates 3.0.13-0ubuntu3.4 amd64 [upgradable from: 3.0.13-0ubuntu3.1]
+htop/noble-updates 3.3.0-4 amd64 [upgradable from: 3.3.0-3]
+`
+	aptUpd := patch.ParseAptUpgradable(aptOut)
+	if len(aptUpd) != 2 || aptUpd[0].Severity != "security" || aptUpd[1].Severity != "regular" {
+		t.Fatalf("unexpected apt severity: %+v", aptUpd)
+	}
+
+	dnfUpd := patch.ParseDnfCheckUpdate("openssl.x86_64 1:3.0.9-2.el9 baseos\nvim.x86_64 2:9.0-1.el9 appstream\n")
+	dnfUpd = patch.MarkDnfSecurityAdvisories(dnfUpd, "RHSA-2026:1001 Important/Sec. openssl-1:3.0.9-2.el9.x86_64\n")
+	if dnfUpd[0].Severity != "security" || dnfUpd[1].Severity != "regular" {
+		t.Fatalf("unexpected dnf advisory severity: %+v", dnfUpd)
+	}
+
+	// Hyphenated Alpine package names + DNF security repository name fallback.
+	apkUpd := patch.ParseApkVersion("ca-certificates-bundle-20240226-r0 < ca-certificates-bundle-20240705-r0\n")
+	if len(apkUpd) != 1 || apkUpd[0].Package != "ca-certificates-bundle" || apkUpd[0].Severity != "regular" {
+		t.Fatalf("unexpected apk hyphenated parse: %+v", apkUpd)
+	}
+
+	secRepoDnf := patch.ParseDnfCheckUpdate("curl.x86_64 7.88.1-1.el9 rhel-9-security\n")
+	if len(secRepoDnf) != 1 || secRepoDnf[0].Severity != "security" {
+		t.Fatalf("expected security repo classification: %+v", secRepoDnf)
+	}
+}

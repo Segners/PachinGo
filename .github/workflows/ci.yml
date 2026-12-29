@@ -2,9 +2,9 @@ name: CI Pipeline
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, dev]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, dev]
 
 permissions:
   contents: read
@@ -30,6 +30,12 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/frontend/package-lock.json
 
+      - name: Build Desktop Frontend (required for go:embed)
+        working-directory: desktop/frontend
+        run: |
+          npm ci
+          npm run build
+
       - name: Check formatting
         run: |
           if [ -n "$(gofmt -l ./cmd ./internal ./desktop/*.go)" ]; then
@@ -39,7 +45,7 @@ jobs:
           fi
 
       - name: Run go vet
-        run: go vet ./cmd/... ./internal/...
+        run: go vet ./cmd/... ./internal/... ./desktop/...
 
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
@@ -48,7 +54,7 @@ jobs:
           args: --timeout=5m ./cmd/... ./internal/...
 
       - name: Run Unit Tests (with Race Detector)
-        run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./cmd/... ./internal/...
+        run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./cmd/... ./internal/... ./desktop/...
 
       - name: Upload coverage
         if: always()
@@ -58,12 +64,12 @@ jobs:
           path: coverage.txt
           if-no-files-found: ignore
 
-      - name: Cross-Platform Build Verification
+      - name: Cross-Platform CLI Build Verification
         run: |
           GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/pachingo
           GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/pachingo
+          GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/pachingo
+          GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/pachingo
 
       - name: Build desktop package
-        run: |
-          cd desktop/frontend && npm ci && npm run build
-          cd ../.. && go build -o /dev/null ./desktop/
+        run: go build -o /dev/null ./desktop/
