@@ -7,25 +7,33 @@ import {
     CancelOperation,
     CheckUpdates,
     DeleteTarget,
+    DeployHelper,
+    DeployHelperViaProxmox,
     DiscoverProxmox,
     ExportExcel,
     ExportExcelAs,
     GetAuditTail,
     GetConfigPath,
+    GetDefaultPublicKey,
     GetExportsDir,
     GetGlobalSettings,
+    GetHelperInstallScript,
+    GetProxmoxHelperScript,
     ImportProxmoxTargets,
     ListTargets,
     OpenPath,
+    ProbeEndpointHostKey,
     ProbeTargetHostKey,
     RebootTargets,
     SaveGlobalSettings,
     ScanInventory,
     SelectConfigFile,
+    SelectPrivateKeyFile,
+    TrustEndpointHostKey,
     TrustTargetHostKey,
     UpsertTargetWithSecrets,
 } from '../wailsjs/go/main/App';
-import {main, proxmox} from '../wailsjs/go/models';
+import {executor, main, proxmox} from '../wailsjs/go/models';
 import {EventsOn, WindowSetDarkTheme, WindowSetLightTheme} from '../wailsjs/runtime/runtime';
 import {
     IconCloud,
@@ -49,7 +57,15 @@ import {
     IconTrash,
     IconX,
 } from './components/Icons';
-import {ConfirmModal, GlobalSettingsModal, HostKeyModal, ProxmoxModal} from './components/Modals';
+import {
+    ConfirmModal,
+    GlobalSettingsModal,
+    HelperDeployFormState,
+    HelperSetupModal,
+    HostKeyModal,
+    ProxmoxModal,
+    ProxmoxSSHDeployFormState,
+} from './components/Modals';
 import {TargetDrawer} from './components/TargetDrawer';
 import {
     AuditEvent,
@@ -190,6 +206,13 @@ function App() {
     const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>(null);
     const [hostKeyDialog, setHostKeyDialog] = useState<HostKeyDialogState>(null);
     const [showProxmoxModal, setShowProxmoxModal] = useState(false);
+    const [showHelperModal, setShowHelperModal] = useState(false);
+    const [helperPubKey, setHelperPubKey] = useState('');
+    const [helperScript, setHelperScript] = useState('');
+    const [helperProxmoxScript, setHelperProxmoxScript] = useState('');
+    const [helperDeployResults, setHelperDeployResults] = useState<executor.DeployHelperResult[]>([]);
+    const [pveDeployResults, setPveDeployResults] = useState<executor.ProxmoxLXCDeployResult[]>([]);
+    const [pveDeployError, setPveDeployError] = useState('');
     const [pveReq, setPveReq] = useState({
         base_url: 'https://10.0.0.2:8006',
         token_id: 'root@pam!pachingo',
@@ -305,6 +328,7 @@ function App() {
                 setHostKeyDialog(null);
                 setShowSettingsModal(false);
                 setShowProxmoxModal(false);
+                setShowHelperModal(false);
                 setDrawerOpen(false);
             }
         };
@@ -392,6 +416,7 @@ function App() {
             ...t,
             port: t.port || 22,
             jump_host: t.jump_host || '',
+            mode: t.mode || '',
             ssh_password: '',
             sudo_password: '',
             key_passphrase: '',
@@ -435,6 +460,7 @@ function App() {
                     port: portNum,
                     private_key: form.private_key?.trim() || undefined,
                     jump_host: form.jump_host?.trim() || undefined,
+                    mode: form.mode?.trim() || undefined,
                     package_manager: form.package_manager?.trim() || undefined,
                     tags,
                     enabled,
@@ -502,13 +528,33 @@ function App() {
         }
     }
 
+    async function openEndpointHostKeyModal(host: string, port: number) {
+        setHostKeyDialog({
+            targetName: `Proxmox (${host})`,
+            endpoint: {host, port},
+            loading: true,
+            info: null,
+            error: '',
+            replaceMismatch: false,
+        });
+        try {
+            const info = await ProbeEndpointHostKey(host, port);
+            setHostKeyDialog((cur) => (cur ? {...cur, loading: false, info} : null));
+        } catch (err) {
+            setHostKeyDialog((cur) => (cur ? {...cur, loading: false, error: String(err)} : null));
+        }
+    }
+
     async function approveHostKey() {
         if (!hostKeyDialog?.info) return;
-        const {targetName, info, replaceMismatch} = hostKeyDialog;
+        const {targetName, endpoint, info, replaceMismatch} = hostKeyDialog;
         setHostKeyDialog({...hostKeyDialog, loading: true, error: ''});
         try {
-            const updated = await TrustTargetHostKey(targetName, info.fingerprint, replaceMismatch);
+            const updated = endpoint
+                ? await TrustEndpointHostKey(endpoint.host, endpoint.port, info.fingerprint, replaceMismatch)
+                : await TrustTargetHostKey(targetName, info.fingerprint, replaceMismatch);
             setHostKeyDialog((cur) => (cur ? {...cur, loading: false, info: updated} : null));
+            if (endpoint) setPveDeployError('');
             notify(`Empreinte SSH de « ${targetName} » approuvée.`, 'success');
             await refresh();
         } catch (err) {
@@ -769,6 +815,121 @@ function App() {
     function clearConsole() {
         if (!selectedPatchTarget) return;
         setConsoleByTarget((prev) => ({...prev, [selectedPatchTarget]: ''}));
+    }
+
+    async function openHelperSetupModal() {
+        let pub = helperPubKey;
+        if (!pub) {
+            pub = await GetDefaultPublicKey().catch(() => '');
+            setHelperPubKey(pub);
+        }
+        const [script, pveScript] = await Promise.all([
+            GetHelperInstallScript(pub).catch(() => ''),
+            GetProxmoxHelperScript(pub).catch(() => ''),
+        ]);
+        setHelperScript(script);
+        setHelperProxmoxScript(pveScript);
+        setHelperDeployResults([]);
+        setPveDeployResults([]);
+        setPveDeployError('');
+        setShowHelperModal(true);
+    }
+
+    useEffect(() => {
+        if (!showHelperModal) return;
+        Promise.all([
+            GetHelperInstallScript(helperPubKey).catch(() => ''),
+            GetProxmoxHelperScript(helperPubKey).catch(() => ''),
+        ]).then(([s, pve]) => {
+            setHelperScript(s);
+            setHelperProxmoxScript(pve);
+        });
+    }, [showHelperModal, helperPubKey]);
+
+    async function copyTextToClipboard(text: string, successMsg: string) {
+        if (!text) return;
+        try {
+            await navigator.clipboard.writeText(text);
+            notify(successMsg, 'success');
+        } catch {
+            notify('Impossible de copier dans le presse-papiers.', 'error');
+        }
+    }
+
+    async function runProxmoxSSHHelperDeploy(pveForm: ProxmoxSSHDeployFormState) {
+        setBusy(true);
+        setPveDeployResults([]);
+        setPveDeployError('');
+        notify(`Connexion SSH au Proxmox ${pveForm.proxmoxHost} et déploiement LXC…`, 'busy');
+        try {
+            const res = await DeployHelperViaProxmox(
+                new executor.ProxmoxDeployRequest({
+                    proxmox_host: pveForm.proxmoxHost.trim(),
+                    proxmox_port: Number(pveForm.proxmoxPort) || 22,
+                    proxmox_user: pveForm.proxmoxUser.trim() || 'root',
+                    proxmox_pass: pveForm.proxmoxPass,
+                    proxmox_key: pveForm.proxmoxKey.trim(),
+                    proxmox_key_pass: pveForm.proxmoxKeyPass,
+                    public_key: helperPubKey.trim(),
+                    exclude_vmids: pveForm.excludeVMIDs.trim(),
+                    switch_mode: pveForm.switchMode,
+                }),
+            );
+            const list = res ?? [];
+            setPveDeployResults(list);
+            const okCount = list.filter((r) => r.success).length;
+            const errCount = list.length - okCount;
+            await refresh();
+            notify(
+                errCount > 0
+                    ? `Proxmox LXC : ${okCount} équipé(s), ${errCount} échec(s).`
+                    : `${okCount} conteneur(s) LXC équipé(s) via Proxmox !`,
+                errCount > 0 ? 'error' : 'success',
+            );
+        } catch (err) {
+            const msg = String(err);
+            setPveDeployError(msg);
+            notify(msg, 'error');
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function runBulkHelperDeploy(targetNames: string[], deployForm: HelperDeployFormState) {
+        if (targetNames.length === 0) {
+            notify('Sélectionnez au moins une cible.', 'error');
+            return;
+        }
+        setBusy(true);
+        setHelperDeployResults([]);
+        notify(`Déploiement SSH de pachingo-helper sur ${targetNames.length} cible(s)…`, 'busy');
+        try {
+            const res = await DeployHelper(
+                new executor.DeployHelperRequest({
+                    target_names: targetNames,
+                    public_key: helperPubKey.trim(),
+                    admin_user: deployForm.adminUser.trim(),
+                    admin_key: '',
+                    admin_pass: deployForm.adminPass,
+                    switch_mode: deployForm.switchMode,
+                }),
+            );
+            const list = res ?? [];
+            setHelperDeployResults(list);
+            const okCount = list.filter((r) => r.success).length;
+            const errCount = list.length - okCount;
+            await refresh();
+            notify(
+                errCount > 0
+                    ? `Déploiement terminé : ${okCount} équipée(s), ${errCount} échec(s).`
+                    : `Micro-sonde déployée et verrouillée sur ${okCount} cible(s).`,
+                errCount > 0 ? 'error' : 'success',
+            );
+        } catch (err) {
+            notify(String(err), 'error');
+        } finally {
+            setBusy(false);
+        }
     }
 
     // Global tag catalog with active host counts
@@ -1167,6 +1328,15 @@ function App() {
                                 <button
                                     type="button"
                                     className="btn btn-secondary"
+                                    onClick={openHelperSetupModal}
+                                    title="Script d'installation Linux du compte verrouillé pachingo-helper"
+                                >
+                                    <IconShield />
+                                    <span>Micro-sonde</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
                                     disabled={busy}
                                     onClick={() => setShowProxmoxModal(true)}
                                 >
@@ -1373,6 +1543,16 @@ function App() {
                                                         </td>
                                                         <td>
                                                             <div style={{display: 'flex', gap: '5px', flexWrap: 'wrap'}}>
+                                                                {(t.mode
+                                                                    ? t.mode === 'helper'
+                                                                    : globalSettings.default_mode === 'helper') && (
+                                                                    <span
+                                                                        className="pill pill-accent"
+                                                                        title="Exécution verrouillée via /usr/local/sbin/pachingo-helper"
+                                                                    >
+                                                                        Micro-sonde
+                                                                    </span>
+                                                                )}
                                                                 {hasKey && (
                                                                     <span className="pill">
                                                                         {hasKeyPass ? 'Clé + Passphrase' : 'Clé SSH'}
@@ -2609,8 +2789,33 @@ function App() {
                 setSettings={setGlobalSettings}
                 scanRootsText={scanRootsText}
                 setScanRootsText={setScanRootsText}
+                onOpenHelperGuide={() => {
+                    setShowSettingsModal(false);
+                    openHelperSetupModal();
+                }}
                 onClose={() => setShowSettingsModal(false)}
                 onSubmit={onSaveGlobalSettings}
+            />
+
+            <HelperSetupModal
+                open={showHelperModal}
+                busy={busy}
+                targets={targets}
+                defaultMode={globalSettings.default_mode || 'standard'}
+                defaultPrivateKey={globalSettings.default_private_key || '~/.ssh/id_ed25519'}
+                publicKey={helperPubKey}
+                setPublicKey={setHelperPubKey}
+                installScript={helperScript}
+                proxmoxScript={helperProxmoxScript}
+                deployResults={helperDeployResults}
+                pveDeployResults={pveDeployResults}
+                pveDeployError={pveDeployError}
+                onPickPrivateKey={() => SelectPrivateKeyFile().catch(() => '')}
+                onRunProxmoxSSHDeploy={runProxmoxSSHHelperDeploy}
+                onProbeProxmoxHostKey={openEndpointHostKeyModal}
+                onRunBulkDeploy={runBulkHelperDeploy}
+                onCopyText={copyTextToClipboard}
+                onClose={() => setShowHelperModal(false)}
             />
 
             <ProxmoxModal

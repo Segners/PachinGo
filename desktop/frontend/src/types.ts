@@ -11,6 +11,7 @@ export type Target = {
     password_enc?: string;
     sudo_password_enc?: string;
     jump_host?: string;
+    mode?: string;
     package_manager?: string;
     tags?: string[];
     enabled?: boolean;
@@ -56,6 +57,7 @@ export type ConfirmDialogState =
 
 export type HostKeyDialogState = {
     targetName: string;
+    endpoint?: { host: string; port: number };
     loading: boolean;
     info: sshx.HostKeyInfo | null;
     error: string;
@@ -78,6 +80,7 @@ export const emptyForm: TargetFormState = {
     port: 22,
     private_key: '~/.ssh/id_ed25519',
     jump_host: '',
+    mode: '',
     package_manager: '',
     tags: [],
     enabled: true,
@@ -97,6 +100,7 @@ export const defaultGlobalSettings: main.GlobalSettings = {
     jump_host: '',
     jump_user: '',
     jump_private_key: '',
+    default_mode: 'standard',
     scan_roots: ['/var/www', '/opt', '/srv', '/app', '$HOME'],
 };
 

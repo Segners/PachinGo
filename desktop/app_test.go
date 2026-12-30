@@ -110,6 +110,7 @@ func TestAppGlobalSettingsRoundTripAndValidation(t *testing.T) {
 	}
 	gs.Concurrency = 12
 	gs.JumpHost = "ops@bastion.internal:2222"
+	gs.DefaultMode = config.ModeHelper
 	gs.ScanRoots = []string{"/var/www", "/opt"}
 	if err := a.SaveGlobalSettings(gs); err != nil {
 		t.Fatalf("SaveGlobalSettings: %v", err)
@@ -119,8 +120,17 @@ func TestAppGlobalSettingsRoundTripAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Concurrency != 12 || reloaded.JumpHost != "ops@bastion.internal:2222" || len(reloaded.ScanRoots) != 2 {
+	if reloaded.Concurrency != 12 || reloaded.JumpHost != "ops@bastion.internal:2222" || reloaded.DefaultMode != config.ModeHelper || len(reloaded.ScanRoots) != 2 {
 		t.Fatalf("unexpected reloaded settings: %+v", reloaded)
+	}
+
+	script := a.GetHelperInstallScript("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey pachingo")
+	if !strings.Contains(script, `restrict,command="/usr/bin/sudo -n /usr/local/sbin/pachingo-helper"`) {
+		t.Fatalf("expected ForceCommand restriction in install script: %s", script)
+	}
+	pveScript := a.GetProxmoxHelperScript("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey pachingo")
+	if !strings.Contains(pveScript, "pct list") || !strings.Contains(pveScript, "pct push") {
+		t.Fatalf("expected pct list/push in Proxmox bulk LXC script: %s", pveScript)
 	}
 
 	// Invalid timeout and unsafe jump_host must be rejected.

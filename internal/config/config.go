@@ -20,6 +20,9 @@ type Kind string
 const (
 	KindVM  Kind = "vm"
 	KindLXC Kind = "lxc"
+
+	ModeStandard = "standard"
+	ModeHelper   = "helper"
 )
 
 // Duration wraps time.Duration for YAML strings like "10s".
@@ -74,6 +77,7 @@ type SSHConfig struct {
 	JumpHost       string   `yaml:"jump_host,omitempty" json:"jump_host,omitempty"`
 	JumpUser       string   `yaml:"jump_user,omitempty" json:"jump_user,omitempty"`
 	JumpPrivateKey string   `yaml:"jump_private_key,omitempty" json:"jump_private_key,omitempty"`
+	DefaultMode    string   `yaml:"default_mode,omitempty" json:"default_mode,omitempty"` // standard | helper
 }
 
 // Target is a single SSH-reachable host.
@@ -88,6 +92,7 @@ type Target struct {
 	PasswordEnc      string   `yaml:"password_enc,omitempty" json:"password_enc,omitempty"`
 	SudoPasswordEnc  string   `yaml:"sudo_password_enc,omitempty" json:"sudo_password_enc,omitempty"`
 	JumpHost         string   `yaml:"jump_host,omitempty" json:"jump_host,omitempty"`
+	Mode             string   `yaml:"mode,omitempty" json:"mode,omitempty"`                       // standard | helper (empty = inherit ssh.default_mode)
 	PackageManager   string   `yaml:"package_manager,omitempty" json:"package_manager,omitempty"` // apt|dnf|yum|apk optional override
 	Tags             []string `yaml:"tags,omitempty" json:"tags,omitempty"`
 	Enabled          *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
@@ -161,6 +166,7 @@ func applyDefaults(cfg *Config) {
 	if cfg.SSH.KnownHosts == "" {
 		cfg.SSH.KnownHosts = "~/.ssh/known_hosts"
 	}
+	cfg.SSH.DefaultMode = strings.ToLower(strings.TrimSpace(cfg.SSH.DefaultMode))
 	if len(cfg.ScanRoots) == 0 {
 		cfg.ScanRoots = []string{"/var/www", "/opt", "/srv", "/app", "$HOME"}
 	}
@@ -169,6 +175,7 @@ func applyDefaults(cfg *Config) {
 		t.Name = strings.TrimSpace(t.Name)
 		t.Host = strings.TrimSpace(t.Host)
 		t.User = strings.TrimSpace(t.User)
+		t.Mode = strings.ToLower(strings.TrimSpace(t.Mode))
 		t.PackageManager = strings.ToLower(strings.TrimSpace(t.PackageManager))
 		if t.User == "" {
 			t.User = cfg.SSH.DefaultUser
@@ -268,6 +275,40 @@ func validatePackageManager(pm string) error {
 	}
 }
 
+func validateExecutionMode(m string) error {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case "", ModeStandard, ModeHelper:
+		return nil
+	default:
+		return fmt.Errorf("execution mode %q must be %q or %q", m, ModeStandard, ModeHelper)
+	}
+}
+
+// EffectiveMode resolves the execution mode for a target ("standard" or "helper").
+func (c *Config) EffectiveMode(t Target) string {
+	switch strings.ToLower(strings.TrimSpace(t.Mode)) {
+	case ModeHelper:
+		return ModeHelper
+	case ModeStandard:
+		return ModeStandard
+	}
+	if c != nil && strings.EqualFold(strings.TrimSpace(c.SSH.DefaultMode), ModeHelper) {
+		return ModeHelper
+	}
+	return ModeStandard
+}
+
+// EffectiveUser resolves the SSH username for a target.
+func (c *Config) EffectiveUser(t Target) string {
+	if u := strings.TrimSpace(t.User); u != "" {
+		return u
+	}
+	if c != nil && strings.TrimSpace(c.SSH.DefaultUser) != "" {
+		return strings.TrimSpace(c.SSH.DefaultUser)
+	}
+	return "root"
+}
+
 // ParseJumpEndpoint parses an optional [user@]host[:port] bastion specification.
 func ParseJumpEndpoint(raw string) (user, host string, port int, err error) {
 	s := strings.TrimSpace(raw)
@@ -321,6 +362,9 @@ func (c *Config) Validate() error {
 	if _, _, _, err := ParseJumpEndpoint(c.SSH.JumpHost); err != nil {
 		return fmt.Errorf("ssh.jump_host: %w", err)
 	}
+	if err := validateExecutionMode(c.SSH.DefaultMode); err != nil {
+		return fmt.Errorf("ssh.default_mode: %w", err)
+	}
 	if c.SSH.ConnectTimeout < 0 {
 		return errors.New("ssh.connect_timeout cannot be negative")
 	}
@@ -358,6 +402,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("target %s: %w", t.Name, err)
 		}
 		if err := validatePackageManager(t.PackageManager); err != nil {
+			return fmt.Errorf("target %s: %w", t.Name, err)
+		}
+		if err := validateExecutionMode(t.Mode); err != nil {
 			return fmt.Errorf("target %s: %w", t.Name, err)
 		}
 		if _, _, _, err := ParseJumpEndpoint(t.JumpHost); err != nil {
@@ -459,6 +506,7 @@ func (c *Config) UpsertTarget(t Target) error {
 	t.User = strings.TrimSpace(t.User)
 	t.PrivateKey = strings.TrimSpace(t.PrivateKey)
 	t.JumpHost = strings.TrimSpace(t.JumpHost)
+	t.Mode = strings.ToLower(strings.TrimSpace(t.Mode))
 	t.PackageManager = strings.ToLower(strings.TrimSpace(t.PackageManager))
 	if t.Name == "" {
 		return errors.New("name is required")

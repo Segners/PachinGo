@@ -53,6 +53,7 @@ export function TargetDrawer({
             editing &&
             Boolean(
                 form.jump_host ||
+                    form.mode ||
                     form.package_manager ||
                     hasStoredSSHPass ||
                     hasStoredSudoPass ||
@@ -64,6 +65,7 @@ export function TargetDrawer({
         editing,
         form.name,
         form.jump_host,
+        form.mode,
         form.package_manager,
         hasStoredSSHPass,
         hasStoredSudoPass,
@@ -187,6 +189,18 @@ export function TargetDrawer({
 
                         {showAdvanced && (
                             <div className="disclosure-content">
+                                <label className="field">
+                                    <span className="field-label">Mode d&apos;exécution distant</span>
+                                    <select
+                                        value={form.mode || ''}
+                                        onChange={(e) => setForm({...form, mode: e.target.value})}
+                                    >
+                                        <option value="">Par défaut (réglage global)</option>
+                                        <option value="helper">Micro-sonde verrouillée (pachingo-helper)</option>
+                                        <option value="standard">SSH standard (agentless)</option>
+                                    </select>
+                                </label>
+
                                 <div className="grid-2">
                                     <label className="field">
                                         <span className="field-label">Bastion dédié</span>

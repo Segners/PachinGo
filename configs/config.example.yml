@@ -6,6 +6,7 @@ ssh:
   command_timeout: 5m
   known_hosts: ~/.ssh/known_hosts
   default_private_key: ~/.ssh/id_ed25519
+  default_mode: standard # standard | helper (micro-sonde verrouillée pachingo-helper)
 scan_roots:
   - /var/www
   - /opt

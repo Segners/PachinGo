@@ -16,6 +16,7 @@ import (
 	"github.com/Segners/PachinGo/internal/config"
 	"github.com/Segners/PachinGo/internal/crypto"
 	"github.com/Segners/PachinGo/internal/executor"
+	"github.com/Segners/PachinGo/internal/helper"
 	"github.com/Segners/PachinGo/internal/inventory"
 	"github.com/Segners/PachinGo/internal/proxmox"
 	"github.com/Segners/PachinGo/internal/report"
@@ -50,6 +51,7 @@ type GlobalSettings struct {
 	JumpHost       string   `json:"jump_host"`
 	JumpUser       string   `json:"jump_user"`
 	JumpPrivateKey string   `json:"jump_private_key"`
+	DefaultMode    string   `json:"default_mode"`
 	ScanRoots      []string `json:"scan_roots"`
 }
 
@@ -280,6 +282,10 @@ func (a *App) GetGlobalSettings() (GlobalSettings, error) {
 		return GlobalSettings{}, err
 	}
 	c := a.cfg
+	defaultMode := c.SSH.DefaultMode
+	if defaultMode == "" {
+		defaultMode = config.ModeStandard
+	}
 	return GlobalSettings{
 		Concurrency:    c.Concurrency,
 		DefaultUser:    c.SSH.DefaultUser,
@@ -291,6 +297,7 @@ func (a *App) GetGlobalSettings() (GlobalSettings, error) {
 		JumpHost:       c.SSH.JumpHost,
 		JumpUser:       c.SSH.JumpUser,
 		JumpPrivateKey: c.SSH.JumpPrivateKey,
+		DefaultMode:    defaultMode,
 		ScanRoots:      append([]string(nil), c.ScanRoots...),
 	}, nil
 }
@@ -322,6 +329,7 @@ func (a *App) SaveGlobalSettings(gs GlobalSettings) error {
 	cp.SSH.JumpHost = strings.TrimSpace(gs.JumpHost)
 	cp.SSH.JumpUser = strings.TrimSpace(gs.JumpUser)
 	cp.SSH.JumpPrivateKey = strings.TrimSpace(gs.JumpPrivateKey)
+	cp.SSH.DefaultMode = strings.ToLower(strings.TrimSpace(gs.DefaultMode))
 	var cleanRoots []string
 	for _, r := range gs.ScanRoots {
 		if trimmed := strings.TrimSpace(r); trimmed != "" {
@@ -971,4 +979,293 @@ func (a *App) SelectConfigFile() (string, error) {
 		return "", err
 	}
 	return a.GetConfigPath(), nil
+}
+
+// SelectPrivateKeyFile opens a native file dialog starting in ~/.ssh so the user can pick an SSH private key.
+func (a *App) SelectPrivateKeyFile() (string, error) {
+	defaultDir := config.ExpandHome("~/.ssh")
+	if info, err := os.Stat(defaultDir); err != nil || !info.IsDir() {
+		defaultDir = ""
+	}
+	chosen, err := runtime.OpenFileDialog(a.appCtx(), runtime.OpenDialogOptions{
+		DefaultDirectory: defaultDir,
+		Title:            "Choisir une clé privée SSH",
+	})
+	if err != nil || strings.TrimSpace(chosen) == "" {
+		return "", err
+	}
+	return strings.TrimSpace(chosen), nil
+}
+
+// GetDefaultPublicKey reads the local .pub file matching default_private_key (or ~/.ssh/id_ed25519.pub)
+// so the pachingo-helper setup assistant can pre-fill authorized_keys safely.
+func (a *App) GetDefaultPublicKey() string {
+	cfg, err := a.snapshotCfg()
+	var candidates []string
+	if err == nil && strings.TrimSpace(cfg.SSH.DefaultKey) != "" {
+		priv := config.ExpandHome(strings.TrimSpace(cfg.SSH.DefaultKey))
+		if strings.HasSuffix(strings.ToLower(priv), ".pub") {
+			candidates = append(candidates, priv)
+		} else {
+			candidates = append(candidates, priv+".pub")
+		}
+	}
+	candidates = append(
+		candidates,
+		config.ExpandHome("~/.ssh/id_ed25519.pub"),
+		config.ExpandHome("~/.ssh/id_rsa.pub"),
+	)
+	for _, p := range candidates {
+		fi, statErr := os.Stat(p)
+		if statErr != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > 4096 {
+			continue
+		}
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			continue
+		}
+		line := strings.TrimSpace(strings.SplitN(string(raw), "\n", 2)[0])
+		if strings.HasPrefix(line, "ssh-") || strings.HasPrefix(line, "ecdsa-") || strings.HasPrefix(line, "sk-") {
+			return line
+		}
+	}
+	return ""
+}
+
+// GetHelperInstallScript returns the hardened POSIX setup script for pachingo-helper with the operator's public key.
+func (a *App) GetHelperInstallScript(publicKey string) string {
+	return helper.BuildLinuxInstallScript(publicKey)
+}
+
+// GetProxmoxHelperScript returns the Proxmox VE host bulk LXC deployment script with the operator's public key.
+func (a *App) GetProxmoxHelperScript(publicKey string) string {
+	return helper.BuildProxmoxBulkLXCScript(publicKey)
+}
+
+func (a *App) resolveHelperLinuxBinary(goarch string) ([]byte, error) {
+	if goarch != "amd64" && goarch != "arm64" {
+		return nil, fmt.Errorf("architecture non supportée : %s", goarch)
+	}
+	binName := "pachingo-helper-linux-" + goarch
+	var candidates []string
+
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil {
+			exe = resolved
+		}
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, binName),
+			filepath.Join(exeDir, "bin", binName),
+		)
+	}
+	root := findProjectRoot()
+	if root != "" {
+		candidates = append(candidates, filepath.Join(root, "bin", binName))
+	}
+
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 1024 {
+			return os.ReadFile(p)
+		}
+	}
+
+	// Auto-compile on the fly if running inside the source repository and Go is installed.
+	if root != "" {
+		goBin, lookErr := exec.LookPath("go")
+		if lookErr != nil {
+			for _, fallback := range []string{`C:\Program Files\Go\bin\go.exe`, `/usr/local/go/bin/go`, `/usr/bin/go`} {
+				if fi, sErr := os.Stat(fallback); sErr == nil && !fi.IsDir() {
+					goBin = fallback
+					break
+				}
+			}
+		}
+		if goBin != "" {
+			outPath := filepath.Join(root, "bin", binName)
+			_ = os.MkdirAll(filepath.Dir(outPath), 0o755)
+			cmd := exec.Command(goBin, "build", "-trimpath", "-ldflags=-s -w", "-o", outPath, "./cmd/pachingo-helper")
+			cmd.Dir = root
+			cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+goarch)
+			if out, bErr := cmd.CombinedOutput(); bErr == nil {
+				return os.ReadFile(outPath)
+			} else {
+				return nil, fmt.Errorf("compilation auto de %s échouée : %w (%s)", binName, bErr, strings.TrimSpace(string(out)))
+			}
+		}
+	}
+
+	return nil, fmt.Errorf("binaire Linux %s introuvable — exécutez 'make build-helper' ou placez %s à côté de PachinGo", binName, binName)
+}
+
+// DeployHelper pushes and locks down pachingo-helper in parallel over SSH across selected targets.
+func (a *App) DeployHelper(req executor.DeployHelperRequest) ([]executor.DeployHelperResult, error) {
+	cfg, err := a.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	ctx, finish := a.beginOp(cfg.SSH.CommandTimeout.Std() + 5*time.Minute)
+	defer finish()
+
+	results, err := executor.DeployHelperAll(ctx, cfg, req, a.resolveHelperLinuxBinary, a.emitPatchLog)
+	if err != nil {
+		return nil, err
+	}
+
+	var succeeded []string
+	for _, r := range results {
+		detail := r.Detail
+		if !r.Success {
+			detail = r.Error
+		}
+		a.logAudit("helper_deploy", r.Name, r.Success, detail)
+		if r.Success {
+			succeeded = append(succeeded, strings.ToLower(r.Name))
+		}
+	}
+
+	if req.SwitchMode && len(succeeded) > 0 {
+		okSet := make(map[string]struct{}, len(succeeded))
+		for _, n := range succeeded {
+			okSet[n] = struct{}{}
+		}
+		a.mu.Lock()
+		if a.ensureCfgLocked() == nil {
+			changed := 0
+			for i := range a.cfg.Targets {
+				if _, ok := okSet[strings.ToLower(a.cfg.Targets[i].Name)]; ok {
+					a.cfg.Targets[i].User = "pachingo"
+					a.cfg.Targets[i].Mode = config.ModeHelper
+					changed++
+				}
+			}
+			if changed > 0 {
+				if saveErr := a.cfg.Save(a.cfgPath); saveErr == nil {
+					a.mu.Unlock()
+					a.logAudit("config_write", "helper_deploy", true, fmt.Sprintf("%d cible(s) basculée(s) sur user=pachingo, mode=helper", changed))
+				} else {
+					a.mu.Unlock()
+				}
+			} else {
+				a.mu.Unlock()
+			}
+		} else {
+			a.mu.Unlock()
+		}
+	}
+
+	return results, nil
+}
+
+// ProbeEndpointHostKey captures the SSH host key SHA-256 fingerprint of an arbitrary SSH endpoint (e.g. a Proxmox host).
+func (a *App) ProbeEndpointHostKey(rawHost string, rawPort int) (*sshx.HostKeyInfo, error) {
+	cfg, err := a.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	host, port, err := executor.NormalizeProxmoxEndpoint(rawHost, rawPort)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(a.appCtx(), 15*time.Second)
+	defer cancel()
+	return sshx.ProbeHostKey(ctx, cfg, config.Target{
+		Name: "proxmox:" + host,
+		Host: host,
+		Port: port,
+	})
+}
+
+// TrustEndpointHostKey verifies and writes an arbitrary SSH endpoint's SHA-256 fingerprint (e.g. Proxmox host) into known_hosts.
+func (a *App) TrustEndpointHostKey(rawHost string, rawPort int, expectedFingerprint string, replaceOnMismatch bool) (*sshx.HostKeyInfo, error) {
+	cfg, err := a.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	host, port, err := executor.NormalizeProxmoxEndpoint(rawHost, rawPort)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(a.appCtx(), 15*time.Second)
+	defer cancel()
+	t := config.Target{
+		Name: "proxmox:" + host,
+		Host: host,
+		Port: port,
+	}
+	info, err := sshx.TrustHostKey(ctx, cfg, t, expectedFingerprint, replaceOnMismatch)
+	if err != nil {
+		a.logAudit("hostkey_trust", t.Name, false, err.Error())
+		return nil, err
+	}
+	a.logAudit("hostkey_trust", t.Name, true, info.KeyType+" "+info.Fingerprint)
+	return info, nil
+}
+
+// DeployHelperViaProxmox connects once over SSH to a Proxmox VE server, uploads pachingo-helper,
+// and pushes it into all running LXC containers via `pct push` and `pct exec`.
+func (a *App) DeployHelperViaProxmox(req executor.ProxmoxDeployRequest) ([]executor.ProxmoxLXCDeployResult, error) {
+	cfg, err := a.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	ctx, finish := a.beginOp(cfg.SSH.CommandTimeout.Std() + 8*time.Minute)
+	defer finish()
+
+	results, err := executor.DeployHelperViaProxmox(ctx, cfg, req, a.resolveHelperLinuxBinary, a.emitPatchLog)
+	if err != nil {
+		return nil, err
+	}
+
+	okNames := map[string]struct{}{}
+	okIPs := map[string]struct{}{}
+	for _, r := range results {
+		detail := r.Detail
+		if !r.Success {
+			detail = r.Error
+		}
+		a.logAudit("pve_helper_deploy", fmt.Sprintf("%s (lxc/%d)", r.Name, r.VMID), r.Success, detail)
+		if r.Success && !strings.HasPrefix(r.Detail, "Ignoré") {
+			if r.Name != "" {
+				okNames[strings.ToLower(strings.TrimSpace(r.Name))] = struct{}{}
+			}
+			for _, ip := range r.IPs {
+				if trimmed := strings.ToLower(strings.TrimSpace(ip)); trimmed != "" {
+					okIPs[trimmed] = struct{}{}
+				}
+			}
+		}
+	}
+
+	if req.SwitchMode && (len(okNames) > 0 || len(okIPs) > 0) {
+		a.mu.Lock()
+		if a.ensureCfgLocked() == nil {
+			changed := 0
+			for i := range a.cfg.Targets {
+				tName := strings.ToLower(strings.TrimSpace(a.cfg.Targets[i].Name))
+				tHost := strings.ToLower(strings.TrimSpace(a.cfg.Targets[i].Host))
+				_, matchName := okNames[tName]
+				_, matchIP := okIPs[tHost]
+				if matchName || matchIP {
+					a.cfg.Targets[i].User = "pachingo"
+					a.cfg.Targets[i].Mode = config.ModeHelper
+					changed++
+				}
+			}
+			if changed > 0 {
+				if saveErr := a.cfg.Save(a.cfgPath); saveErr == nil {
+					a.mu.Unlock()
+					a.logAudit("config_write", "pve_helper_deploy", true, fmt.Sprintf("%d cible(s) LXC basculée(s) sur user=pachingo, mode=helper", changed))
+				} else {
+					a.mu.Unlock()
+				}
+			} else {
+				a.mu.Unlock()
+			}
+		} else {
+			a.mu.Unlock()
+		}
+	}
+
+	return results, nil
 }

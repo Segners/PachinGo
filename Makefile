@@ -4,7 +4,7 @@ BUILD_DIR  := bin
 MAIN_PATH  := ./cmd/pachingo
 GO_FLAGS   := -trimpath -ldflags="-s -w"
 
-.PHONY: all build test lint fmt vet run clean check-tools desktop-dev desktop-build help
+.PHONY: all build build-helper test lint fmt vet run clean check-tools desktop-dev desktop-build help
 
 all: lint test build
 
@@ -13,6 +13,13 @@ build:
 	@echo "--> Building $(APP_NAME)..."
 	@mkdir -p $(BUILD_DIR)
 	go build $(GO_FLAGS) -o $(BUILD_DIR)/$(APP_NAME) $(MAIN_PATH)
+
+## build-helper: Cross-compile la micro-sonde statique Linux (amd64 & arm64)
+build-helper:
+	@echo "--> Building static Linux pachingo-helper binaries..."
+	@mkdir -p $(BUILD_DIR)
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(GO_FLAGS) -o $(BUILD_DIR)/pachingo-helper-linux-amd64 ./cmd/pachingo-helper
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(GO_FLAGS) -o $(BUILD_DIR)/pachingo-helper-linux-arm64 ./cmd/pachingo-helper
 
 ## test: Exécute les tests unitaires avec race detector
 test:
