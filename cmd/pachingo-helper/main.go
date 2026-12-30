@@ -23,7 +23,7 @@ func main() {
 
 	inv, err := helper.ParseInvocation(os.Args[1:], os.Getenv("SSH_ORIGINAL_COMMAND"))
 	if err != nil {
-		fmt.Fprintf(os.Stdout, "%s %s\n", helper.ErrPrefix, err.Error())
+		_, _ = fmt.Fprintf(os.Stdout, "%s %s\n", helper.ErrPrefix, err.Error())
 		os.Exit(2)
 	}
 
@@ -33,10 +33,10 @@ func main() {
 	resp := helper.Execute(ctx, inv, version, os.Stdout)
 	encoded, mErr := json.Marshal(resp)
 	if mErr != nil {
-		fmt.Fprintf(os.Stdout, "%s %s\n", helper.ErrPrefix, mErr.Error())
+		_, _ = fmt.Fprintf(os.Stdout, "%s %s\n", helper.ErrPrefix, mErr.Error())
 		os.Exit(1)
 	}
-	fmt.Fprintf(os.Stdout, "%s%s\n", helper.JSONPrefix, string(encoded))
+	_, _ = fmt.Fprintf(os.Stdout, "%s%s\n", helper.JSONPrefix, string(encoded))
 	if !resp.OK {
 		os.Exit(1)
 	}

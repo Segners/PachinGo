@@ -84,11 +84,15 @@ type Invocation struct {
 	Roots          []string
 }
 
-func isAllowedChar(r rune) bool {
+func isSafeRootChar(r rune) bool {
 	return (r >= 'a' && r <= 'z') ||
 		(r >= 'A' && r <= 'Z') ||
 		(r >= '0' && r <= '9') ||
-		r == '.' || r == '_' || r == '-' || r == '/' || r == ',' || r == '=' || r == ' ' || r == ':'
+		r == '.' || r == '_' || r == '-' || r == '/'
+}
+
+func isAllowedChar(r rune) bool {
+	return isSafeRootChar(r) || r == ',' || r == '=' || r == ' ' || r == ':'
 }
 
 func validateSafeASCII(s string) error {
@@ -113,7 +117,7 @@ func ValidateSafeRoot(raw string) (string, error) {
 		return "", fmt.Errorf("root %q must start with '/'", trimmed)
 	}
 	for _, r := range trimmed {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' || r == '/') {
+		if !isSafeRootChar(r) {
 			return "", fmt.Errorf("root %q contains invalid character %q", trimmed, r)
 		}
 	}
