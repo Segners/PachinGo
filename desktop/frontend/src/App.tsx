@@ -1,297 +1,142 @@
-import {FormEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {FormEvent, MouseEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import './App.css';
-import logo from './assets/pachingo.png';
+import brandMark from './assets/brand-mark.png';
 import {
     ApplySecurityUpdates,
     ApplyUpdates,
     CancelOperation,
     CheckUpdates,
     DeleteTarget,
+    DeployHelper,
+    DeployHelperViaProxmox,
     DiscoverProxmox,
     ExportExcel,
     ExportExcelAs,
     GetAuditTail,
     GetConfigPath,
+    GetDefaultPublicKey,
     GetExportsDir,
     GetGlobalSettings,
+    GetHelperInstallScript,
+    GetProxmoxHelperScript,
     ImportProxmoxTargets,
     ListTargets,
     OpenPath,
+    ProbeEndpointHostKey,
     ProbeTargetHostKey,
     RebootTargets,
     SaveGlobalSettings,
     ScanInventory,
     SelectConfigFile,
+    SelectPrivateKeyFile,
+    TrustEndpointHostKey,
     TrustTargetHostKey,
     UpsertTargetWithSecrets,
 } from '../wailsjs/go/main/App';
-import {main, proxmox, sshx} from '../wailsjs/go/models';
-import {EventsOn} from '../wailsjs/runtime/runtime';
+import {executor, main, proxmox} from '../wailsjs/go/models';
+import {EventsOn, WindowSetDarkTheme, WindowSetLightTheme} from '../wailsjs/runtime/runtime';
+import {
+    IconCloud,
+    IconCopy,
+    IconDownload,
+    IconEdit,
+    IconFileText,
+    IconFolder,
+    IconKey,
+    IconLayers,
+    IconMoon,
+    IconPlus,
+    IconPower,
+    IconRefresh,
+    IconSearch,
+    IconServer,
+    IconShield,
+    IconSliders,
+    IconSun,
+    IconTerminal,
+    IconTrash,
+    IconX,
+} from './components/Icons';
+import {
+    ConfirmModal,
+    GlobalSettingsModal,
+    HelperDeployFormState,
+    HelperSetupModal,
+    HostKeyModal,
+    ProxmoxModal,
+    ProxmoxSSHDeployFormState,
+} from './components/Modals';
+import {TargetDrawer} from './components/TargetDrawer';
+import {
+    AuditEvent,
+    baseFileName,
+    ConfirmDialogState,
+    consoleLineClass,
+    defaultGlobalSettings,
+    emptyForm,
+    formatAuditTime,
+    HOST_VALID_RE,
+    HostInventory,
+    HostKeyDialogState,
+    HostResult,
+    isHostKeyError,
+    parentDir,
+    ProxmoxGuestItem,
+    StatusTone,
+    Tab,
+    Target,
+    TargetFormState,
+    ThemeMode,
+    USER_VALID_RE,
+} from './types';
 
-type Target = {
-    name: string;
-    kind: string;
-    host: string;
-    user?: string;
-    port?: number;
-    private_key?: string;
-    key_passphrase_enc?: string;
-    password_enc?: string;
-    sudo_password_enc?: string;
-    jump_host?: string;
-    package_manager?: string;
-    tags?: string[];
-    enabled?: boolean;
-};
+type PatchStateFilter = 'all' | 'updates' | 'security' | 'reboot' | 'error' | 'uptodate' | 'unchecked';
+type InvStateFilter = 'all' | 'detected' | 'empty' | 'error' | 'unscanned';
 
-type HostResult = {
-    name: string;
-    kind: string;
-    host: string;
-    os?: string;
-    updates?: { package: string; current_version: string; available_version: string; severity?: string }[];
-    reboot_required: boolean;
-    error?: string;
-};
-
-type HostInventory = {
-    name: string;
-    kind: string;
-    host: string;
-    os?: string;
-    techs: { name: string; version: string; source: string; path?: string }[];
-    error?: string;
-};
-
-type AuditEvent = {
-    time: string;
-    user: string;
-    action: string;
-    target?: string;
-    success: boolean;
-    detail?: string;
-};
-
-type Tab = 'targets' | 'patch' | 'inventory' | 'export';
-type StatusTone = 'info' | 'success' | 'error' | 'busy';
-
-type ConfirmDialogState =
-    | { kind: 'delete'; targetName: string }
-    | { kind: 'upgrade'; targetNames: string[]; securityOnly: boolean }
-    | { kind: 'reboot'; targetNames: string[] }
-    | null;
-
-type HostKeyDialogState = {
-    targetName: string;
-    loading: boolean;
-    info: sshx.HostKeyInfo | null;
-    error: string;
-    replaceMismatch: boolean;
-} | null;
-
-const HOST_VALID_RE = /^[a-zA-Z0-9.:-]+$/;
-const USER_VALID_RE = /^[a-zA-Z_][a-zA-Z0-9._-]{0,62}\$?$/;
-
-function formatAuditTime(iso: string): string {
-    if (!iso) return '—';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return iso;
-    return d.toLocaleString('fr-FR', {
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-    });
+function readInitialTheme(): ThemeMode {
+    try {
+        const saved = localStorage.getItem('pachingo-theme');
+        if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+        // Ignore storage errors in restricted webviews
+    }
+    return 'light';
 }
 
-function techBadgeClass(techName: string): string {
-    const lower = techName.toLowerCase();
-    if (lower.includes('angular') || lower.includes('nest')) return 'badge tech-angular';
-    if (lower.includes('react')) return 'badge tech-react';
-    if (lower.includes('vue') || lower.includes('nuxt')) return 'badge tech-vue';
-    if (lower.includes('next')) return 'badge tech-next';
-    if (lower.includes('django')) return 'badge tech-django';
-    if (lower.includes('fastapi')) return 'badge tech-fastapi';
-    if (lower.includes('flask')) return 'badge tech-flask';
-    if (lower.includes('laravel') || lower.includes('symfony')) return 'badge tech-php';
-    if (lower === 'go') return 'badge tech-go';
-    if (lower.includes('docker')) return 'badge tech-docker';
-    if (lower.includes('blazor') || lower.includes('net')) return 'badge tech-dotnet';
-    return 'badge badge-cyan';
-}
-
-function consoleLineClass(line: string): string {
-    const trimmed = line.trimStart();
-    if (trimmed.startsWith('✓')) return 'console-line ok';
-    if (trimmed.startsWith('✗')) return 'console-line err';
-    if (trimmed.startsWith('⚠')) return 'console-line warn';
-    if (trimmed.startsWith('→')) return 'console-line step';
-    return 'console-line';
-}
-
-function parentDir(filePath: string): string {
-    const idx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
-    return idx > 0 ? filePath.slice(0, idx) : filePath;
-}
-
-function isHostKeyError(errText?: string): boolean {
-    if (!errText) return false;
-    const low = errText.toLowerCase();
-    return low.includes('known_hosts') || low.includes('knownhosts') || low.includes('key is unknown') || low.includes('key mismatch');
-}
-
-/** Sélecteur de cibles activées avec filtres rapides (Tout, Aucun, VM, LXC, Tags). */
-function TargetPicker({
-    targets,
-    selected,
-    onChange,
+function IndeterminateCheckbox({
+    checked,
+    indeterminate,
     disabled,
+    title,
+    onChange,
 }: {
-    targets: Target[];
-    selected: string[];
-    onChange: (names: string[]) => void;
+    checked: boolean;
+    indeterminate: boolean;
     disabled?: boolean;
+    title?: string;
+    onChange: () => void;
 }) {
-    const enabled = useMemo(() => targets.filter((t) => t.enabled !== false), [targets]);
-    const selectedSet = useMemo(() => new Set(selected), [selected]);
-
-    const availableTags = useMemo(() => {
-        const s = new Set<string>();
-        for (const t of enabled) {
-            for (const tag of t.tags ?? []) {
-                if (tag) s.add(tag);
-            }
+    const ref = useRef<HTMLInputElement | null>(null);
+    useEffect(() => {
+        if (ref.current) {
+            ref.current.indeterminate = indeterminate;
         }
-        return Array.from(s).slice(0, 6);
-    }, [enabled]);
-
-    function apply(kind: 'all' | 'none' | 'vm' | 'lxc') {
-        if (kind === 'all') {
-            onChange(enabled.map((t) => t.name));
-            return;
-        }
-        if (kind === 'none') {
-            onChange([]);
-            return;
-        }
-        onChange(enabled.filter((t) => t.kind === kind).map((t) => t.name));
-    }
-
-    function selectByTag(tag: string) {
-        onChange(enabled.filter((t) => (t.tags ?? []).includes(tag)).map((t) => t.name));
-    }
-
-    function toggle(name: string) {
-        if (selectedSet.has(name)) {
-            onChange(selected.filter((n) => n !== name));
-            return;
-        }
-        onChange([...selected, name]);
-    }
+    }, [indeterminate]);
 
     return (
-        <div className="picker-box">
-            <div className="picker-top">
-                <div className="filter-group">
-                    <button type="button" className="ghost" disabled={disabled} onClick={() => apply('all')}>
-                        Tout ({enabled.length})
-                    </button>
-                    <button type="button" className="ghost" disabled={disabled} onClick={() => apply('none')}>
-                        Aucun
-                    </button>
-                    <button type="button" className="ghost" disabled={disabled} onClick={() => apply('vm')}>
-                        VM
-                    </button>
-                    <button type="button" className="ghost" disabled={disabled} onClick={() => apply('lxc')}>
-                        LXC
-                    </button>
-                    {availableTags.map((tag) => (
-                        <button
-                            key={tag}
-                            type="button"
-                            className="ghost"
-                            disabled={disabled}
-                            onClick={() => selectByTag(tag)}
-                        >
-                            #{tag}
-                        </button>
-                    ))}
-                </div>
-                <span className="picker-count">
-                    {selected.length} / {enabled.length} sélectionnée{selected.length > 1 ? 's' : ''}
-                </span>
-            </div>
-            {enabled.length === 0 ? (
-                <p className="muted" style={{margin: 0}}>
-                    Aucune cible activée dans la configuration.
-                </p>
-            ) : (
-                <ul className="picker-list">
-                    {enabled.map((t) => {
-                        const isChecked = selectedSet.has(t.name);
-                        return (
-                            <li key={t.name}>
-                                <label className={isChecked ? 'picker-item checked' : 'picker-item'}>
-                                    <input
-                                        type="checkbox"
-                                        checked={isChecked}
-                                        disabled={disabled}
-                                        onChange={() => toggle(t.name)}
-                                    />
-                                    <strong>{t.name}</strong>
-                                    <span className={t.kind === 'lxc' ? 'badge badge-lxc' : 'badge badge-vm'}>
-                                        {t.kind}
-                                    </span>
-                                    <span className="muted mono">{t.host}</span>
-                                </label>
-                            </li>
-                        );
-                    })}
-                </ul>
-            )}
-        </div>
+        <input
+            ref={ref}
+            type="checkbox"
+            checked={checked}
+            disabled={disabled}
+            title={title}
+            onChange={onChange}
+        />
     );
 }
 
-type TargetFormState = Target & {
-    ssh_password?: string;
-    sudo_password?: string;
-    key_passphrase?: string;
-};
-
-const emptyForm: TargetFormState = {
-    name: '',
-    kind: 'vm',
-    host: '',
-    user: '',
-    port: 22,
-    private_key: '~/.ssh/id_ed25519',
-    jump_host: '',
-    package_manager: '',
-    tags: [],
-    enabled: true,
-    ssh_password: '',
-    sudo_password: '',
-    key_passphrase: '',
-};
-
-const defaultGlobalSettings: main.GlobalSettings = {
-    concurrency: 8,
-    default_user: 'root',
-    default_port: 22,
-    connect_timeout: '10s',
-    command_timeout: '5m',
-    known_hosts: '~/.ssh/known_hosts',
-    default_private_key: '~/.ssh/id_ed25519',
-    jump_host: '',
-    jump_user: '',
-    jump_private_key: '',
-    scan_roots: ['/var/www', '/opt', '/srv', '/app', '$HOME'],
-};
-
 function App() {
+    const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
     const [tab, setTab] = useState<Tab>('targets');
     const [configPath, setConfigPath] = useState('');
     const [targets, setTargets] = useState<Target[]>([]);
@@ -299,6 +144,8 @@ function App() {
     const [scanRootsText, setScanRootsText] = useState('');
     const [showSettingsModal, setShowSettingsModal] = useState(false);
 
+    // Slide-over Target Drawer state
+    const [drawerOpen, setDrawerOpen] = useState(false);
     const [form, setForm] = useState<TargetFormState>(emptyForm);
     const [editing, setEditing] = useState(false);
     const [hasStoredSSHPass, setHasStoredSSHPass] = useState(false);
@@ -307,37 +154,65 @@ function App() {
     const [clearSSHPass, setClearSSHPass] = useState(false);
     const [clearSudoPass, setClearSudoPass] = useState(false);
     const [clearKeyPass, setClearKeyPass] = useState(false);
-    const [showSecrets, setShowSecrets] = useState(false);
+    const [tagsInput, setTagsInput] = useState('');
 
+    // Operations & Toast notifications
     const [busy, setBusy] = useState(false);
     const [status, setStatus] = useState('');
     const [statusTone, setStatusTone] = useState<StatusTone>('info');
 
-    const [checks, setChecks] = useState<HostResult[]>([]);
-    const [inventory, setInventory] = useState<HostInventory[]>([]);
+    // Fleet results maps (preserves previous batch results across partial selections on 50+ hosts)
+    const [checksByName, setChecksByName] = useState<Record<string, HostResult>>({});
+    const [runningPatchNames, setRunningPatchNames] = useState<string[]>([]);
+    const [invByName, setInvByName] = useState<Record<string, HostInventory>>({});
+    const [runningInvNames, setRunningInvNames] = useState<string[]>([]);
+
     const [defaultExportsDir, setDefaultExportsDir] = useState('');
     const [exportPath, setExportPath] = useState('');
     const [exportWithCheck, setExportWithCheck] = useState(true);
     const [audit, setAudit] = useState<AuditEvent[]>([]);
 
-    const [tagsInput, setTagsInput] = useState('');
+    // Parc SSH filters
     const [targetFilter, setTargetFilter] = useState<'all' | 'enabled' | 'vm' | 'lxc'>('all');
+    const [targetTagFilter, setTargetTagFilter] = useState('');
     const [targetSearch, setTargetSearch] = useState('');
+
+    // Correctifs (Unified Fleet Table) filters & selection
+    const [patchSel, setPatchSel] = useState<string[]>([]);
+    const [patchKindFilter, setPatchKindFilter] = useState<'all' | 'vm' | 'lxc'>('all');
+    const [patchTagFilter, setPatchTagFilter] = useState('');
+    const [patchStateFilter, setPatchStateFilter] = useState<PatchStateFilter>('all');
+    const [patchHostSearch, setPatchHostSearch] = useState('');
     const [pkgSearch, setPkgSearch] = useState('');
     const [pkgOnlySecurity, setPkgOnlySecurity] = useState(false);
+    const [pkgOnlyFocusedHost, setPkgOnlyFocusedHost] = useState(false);
+
+    // Inventaire (Unified Fleet Table) filters & selection
+    const [invSel, setInvSel] = useState<string[]>([]);
+    const [invViewMode, setInvViewMode] = useState<'hosts' | 'components'>('hosts');
+    const [invKindFilter, setInvKindFilter] = useState<'all' | 'vm' | 'lxc'>('all');
+    const [invTagFilter, setInvTagFilter] = useState('');
+    const [invStateFilter, setInvStateFilter] = useState<InvStateFilter>('all');
     const [invSearch, setInvSearch] = useState('');
+
+    // Audit filter
     const [auditFilter, setAuditFilter] = useState<'all' | 'failures' | 'upgrade' | 'config'>('all');
 
+    // Live SSH Console
     const [selectedPatchTarget, setSelectedPatchTarget] = useState<string | null>(null);
     const [consoleByTarget, setConsoleByTarget] = useState<Record<string, string>>({});
-    const [patchSel, setPatchSel] = useState<string[]>([]);
-    const [invSel, setInvSel] = useState<string[]>([]);
 
+    // Modals
     const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState>(null);
     const [hostKeyDialog, setHostKeyDialog] = useState<HostKeyDialogState>(null);
-
-    // Proxmox VE Discovery Modal state
     const [showProxmoxModal, setShowProxmoxModal] = useState(false);
+    const [showHelperModal, setShowHelperModal] = useState(false);
+    const [helperPubKey, setHelperPubKey] = useState('');
+    const [helperScript, setHelperScript] = useState('');
+    const [helperProxmoxScript, setHelperProxmoxScript] = useState('');
+    const [helperDeployResults, setHelperDeployResults] = useState<executor.DeployHelperResult[]>([]);
+    const [pveDeployResults, setPveDeployResults] = useState<executor.ProxmoxLXCDeployResult[]>([]);
+    const [pveDeployError, setPveDeployError] = useState('');
     const [pveReq, setPveReq] = useState({
         base_url: 'https://10.0.0.2:8006',
         token_id: 'root@pam!pachingo',
@@ -347,15 +222,44 @@ function App() {
     });
     const [pveSSHUser, setPveSSHUser] = useState('deploy');
     const [pveSSHKey, setPveSSHKey] = useState('~/.ssh/id_ed25519');
-    const [pveGuests, setPveGuests] = useState<(proxmox.Guest & { selected: boolean })[]>([]);
+    const [pveGuests, setPveGuests] = useState<ProxmoxGuestItem[]>([]);
 
     const consoleRef = useRef<HTMLPreElement | null>(null);
     const selReady = useRef(false);
+    const lastPatchCheckIdx = useRef<number | null>(null);
+    const lastInvCheckIdx = useRef<number | null>(null);
+
+    // Sync Light / Dark theme with DOM & native Wails window chrome
+    useEffect(() => {
+        document.documentElement.setAttribute('data-theme', theme);
+        try {
+            localStorage.setItem('pachingo-theme', theme);
+        } catch {
+            // Ignore storage errors
+        }
+        if ('runtime' in window) {
+            try {
+                if (theme === 'dark') {
+                    WindowSetDarkTheme();
+                } else {
+                    WindowSetLightTheme();
+                }
+            } catch {
+                // Ignore on non-Windows platforms
+            }
+        }
+    }, [theme]);
 
     const notify = useCallback((msg: string, tone: StatusTone = 'info') => {
         setStatus(msg);
         setStatusTone(tone);
     }, []);
+
+    useEffect(() => {
+        if (!status || busy || statusTone === 'error') return;
+        const timer = window.setTimeout(() => setStatus(''), 4500);
+        return () => window.clearTimeout(timer);
+    }, [status, busy, statusTone]);
 
     const refresh = useCallback(async () => {
         const [path, list, events, gs, expDir] = await Promise.all([
@@ -377,19 +281,22 @@ function App() {
         refresh().catch((e) => notify(String(e), 'error'));
     }, [refresh, notify]);
 
+    const enabledTargets = useMemo(() => targets.filter((t) => t.enabled !== false), [targets]);
+
     useEffect(() => {
-        const enabled = targets.filter((t) => t.enabled !== false).map((t) => t.name);
+        const enabledNames = enabledTargets.map((t) => t.name);
         if (!selReady.current) {
             if (targets.length === 0) return;
-            setPatchSel(enabled);
-            setInvSel(enabled);
+            setPatchSel(enabledNames);
+            setInvSel(enabledNames);
+            if (enabledNames[0]) setSelectedPatchTarget((cur) => cur ?? enabledNames[0]);
             selReady.current = true;
             return;
         }
-        const allowed = new Set(enabled);
+        const allowed = new Set(enabledNames);
         setPatchSel((cur) => cur.filter((n) => allowed.has(n)));
         setInvSel((cur) => cur.filter((n) => allowed.has(n)));
-    }, [targets]);
+    }, [targets, enabledTargets]);
 
     useEffect(() => {
         if (!('runtime' in window)) return;
@@ -421,6 +328,8 @@ function App() {
                 setHostKeyDialog(null);
                 setShowSettingsModal(false);
                 setShowProxmoxModal(false);
+                setShowHelperModal(false);
+                setDrawerOpen(false);
             }
         };
         window.addEventListener('keydown', onKey);
@@ -431,7 +340,7 @@ function App() {
         try {
             const cancelled = await CancelOperation();
             if (cancelled) {
-                notify('Opération interrompue par l’opérateur.', 'info');
+                notify('Opération interrompue.', 'info');
             }
         } catch (e) {
             notify(String(e), 'error');
@@ -444,8 +353,11 @@ function App() {
             if (path) {
                 setConfigPath(path);
                 selReady.current = false;
+                setChecksByName({});
+                setInvByName({});
+                setConsoleByTarget({});
                 await refresh();
-                notify('Fichier de configuration chargé avec succès.', 'success');
+                notify(`Configuration chargée : ${baseFileName(path)}`, 'success');
             }
         } catch (e) {
             notify(String(e), 'error');
@@ -470,7 +382,7 @@ function App() {
             );
             setShowSettingsModal(false);
             await refresh();
-            notify('Paramètres SSH & Bastion enregistrés.', 'success');
+            notify('Paramètres SSH enregistrés.', 'success');
         } catch (err) {
             notify(String(err), 'error');
         } finally {
@@ -478,28 +390,7 @@ function App() {
         }
     }
 
-    function startEdit(t: Target) {
-        setEditing(true);
-        setHasStoredSSHPass(Boolean(t.password_enc));
-        setHasStoredSudoPass(Boolean(t.sudo_password_enc));
-        setHasStoredKeyPass(Boolean(t.key_passphrase_enc));
-        setClearSSHPass(false);
-        setClearSudoPass(false);
-        setClearKeyPass(false);
-        setShowSecrets(false);
-        setForm({
-            ...emptyForm,
-            ...t,
-            port: t.port || 22,
-            jump_host: t.jump_host || '',
-            ssh_password: '',
-            sudo_password: '',
-            key_passphrase: '',
-        });
-        setTagsInput((t.tags ?? []).join(', '));
-    }
-
-    function startCreate() {
+    function openCreateDrawer() {
         setEditing(false);
         setHasStoredSSHPass(false);
         setHasStoredSudoPass(false);
@@ -507,19 +398,41 @@ function App() {
         setClearSSHPass(false);
         setClearSudoPass(false);
         setClearKeyPass(false);
-        setShowSecrets(false);
         setForm({...emptyForm});
         setTagsInput('');
+        setDrawerOpen(true);
     }
 
-    async function onSave(e: FormEvent) {
+    function openEditDrawer(t: Target) {
+        setEditing(true);
+        setHasStoredSSHPass(Boolean(t.password_enc));
+        setHasStoredSudoPass(Boolean(t.sudo_password_enc));
+        setHasStoredKeyPass(Boolean(t.key_passphrase_enc));
+        setClearSSHPass(false);
+        setClearSudoPass(false);
+        setClearKeyPass(false);
+        setForm({
+            ...emptyForm,
+            ...t,
+            port: t.port || 22,
+            jump_host: t.jump_host || '',
+            mode: t.mode || '',
+            ssh_password: '',
+            sudo_password: '',
+            key_passphrase: '',
+        });
+        setTagsInput((t.tags ?? []).join(', '));
+        setDrawerOpen(true);
+    }
+
+    async function onSaveTarget(e: FormEvent) {
         e.preventDefault();
         const hostTrimmed = form.host.trim();
         const userTrimmed = (form.user ?? '').trim();
         const portNum = Number(form.port) || 22;
 
         if (!hostTrimmed || hostTrimmed.startsWith('-') || !HOST_VALID_RE.test(hostTrimmed)) {
-            notify('Hôte ou adresse IP invalide.', 'error');
+            notify('Adresse IP ou nom d’hôte invalide.', 'error');
             return;
         }
         if (portNum < 1 || portNum > 65535) {
@@ -547,6 +460,7 @@ function App() {
                     port: portNum,
                     private_key: form.private_key?.trim() || undefined,
                     jump_host: form.jump_host?.trim() || undefined,
+                    mode: form.mode?.trim() || undefined,
                     package_manager: form.package_manager?.trim() || undefined,
                     tags,
                     enabled,
@@ -560,11 +474,11 @@ function App() {
                     clear_key_passphrase: clearKeyPass,
                 }),
             );
+            setDrawerOpen(false);
             notify(
-                editing ? `Cible « ${form.name.trim()} » mise à jour.` : `Cible « ${form.name.trim()} » enregistrée.`,
+                editing ? `Cible « ${form.name.trim()} » mise à jour.` : `Cible « ${form.name.trim()} » ajoutée.`,
                 'success',
             );
-            startCreate();
             await refresh();
         } catch (err) {
             notify(String(err), 'error');
@@ -578,8 +492,18 @@ function App() {
         setBusy(true);
         try {
             await DeleteTarget(name);
-            if (editing && form.name === name) startCreate();
-            notify(`Cible « ${name} » supprimée de la configuration.`, 'success');
+            if (editing && form.name === name) setDrawerOpen(false);
+            setChecksByName((prev) => {
+                const next = {...prev};
+                delete next[name];
+                return next;
+            });
+            setInvByName((prev) => {
+                const next = {...prev};
+                delete next[name];
+                return next;
+            });
+            notify(`Cible « ${name} » supprimée.`, 'success');
             await refresh();
         } catch (err) {
             notify(String(err), 'error');
@@ -604,14 +528,34 @@ function App() {
         }
     }
 
+    async function openEndpointHostKeyModal(host: string, port: number) {
+        setHostKeyDialog({
+            targetName: `Proxmox (${host})`,
+            endpoint: {host, port},
+            loading: true,
+            info: null,
+            error: '',
+            replaceMismatch: false,
+        });
+        try {
+            const info = await ProbeEndpointHostKey(host, port);
+            setHostKeyDialog((cur) => (cur ? {...cur, loading: false, info} : null));
+        } catch (err) {
+            setHostKeyDialog((cur) => (cur ? {...cur, loading: false, error: String(err)} : null));
+        }
+    }
+
     async function approveHostKey() {
         if (!hostKeyDialog?.info) return;
-        const {targetName, info, replaceMismatch} = hostKeyDialog;
+        const {targetName, endpoint, info, replaceMismatch} = hostKeyDialog;
         setHostKeyDialog({...hostKeyDialog, loading: true, error: ''});
         try {
-            const updated = await TrustTargetHostKey(targetName, info.fingerprint, replaceMismatch);
+            const updated = endpoint
+                ? await TrustEndpointHostKey(endpoint.host, endpoint.port, info.fingerprint, replaceMismatch)
+                : await TrustTargetHostKey(targetName, info.fingerprint, replaceMismatch);
             setHostKeyDialog((cur) => (cur ? {...cur, loading: false, info: updated} : null));
-            notify(`Empreinte SSH de « ${targetName} » enregistrée dans known_hosts.`, 'success');
+            if (endpoint) setPveDeployError('');
+            notify(`Empreinte SSH de « ${targetName} » approuvée.`, 'success');
             await refresh();
         } catch (err) {
             setHostKeyDialog((cur) => (cur ? {...cur, loading: false, error: String(err)} : null));
@@ -621,7 +565,7 @@ function App() {
     async function runProxmoxDiscover(e: FormEvent) {
         e.preventDefault();
         setBusy(true);
-        notify('Interrogation lecture seule du cluster Proxmox VE…', 'busy');
+        notify('Découverte du cluster Proxmox VE…', 'busy');
         try {
             const list = await DiscoverProxmox(new proxmox.DiscoverRequest(pveReq));
             const enriched = (list ?? []).map((g) => ({
@@ -629,7 +573,7 @@ function App() {
                 selected: Boolean(g.host),
             }));
             setPveGuests(enriched);
-            notify(`${enriched.length} machine(s) VM/LXC découverte(s) sur Proxmox.`, 'success');
+            notify(`${enriched.length} machine(s) détectée(s) sur Proxmox.`, 'success');
             await refresh();
         } catch (err) {
             notify(String(err), 'error');
@@ -641,7 +585,7 @@ function App() {
     async function runProxmoxImport() {
         const chosen = pveGuests.filter((g) => g.selected && g.host.trim() !== '');
         if (chosen.length === 0) {
-            notify('Sélectionnez au moins un invité Proxmox disposant d’une adresse IP.', 'error');
+            notify('Sélectionnez au moins un hôte ayant une adresse IP.', 'error');
             return;
         }
         setBusy(true);
@@ -655,7 +599,7 @@ function App() {
             setPveGuests([]);
             selReady.current = false;
             await refresh();
-            notify(`${count} cible(s) Proxmox importée(s) dans le YAML.`, 'success');
+            notify(`${count} cible(s) Proxmox importée(s).`, 'success');
         } catch (err) {
             notify(String(err), 'error');
         } finally {
@@ -663,32 +607,31 @@ function App() {
         }
     }
 
-    function selectedHosts(names: string[]) {
-        const wanted = new Set(names);
-        return targets.filter((t) => t.enabled !== false && wanted.has(t.name));
-    }
-
     async function runCheck() {
         if (patchSel.length === 0) {
-            notify('Sélectionnez au moins une cible à vérifier.', 'error');
+            notify('Cochez au moins une cible dans le tableau.', 'error');
             return;
         }
+        const batch = [...patchSel];
         setBusy(true);
-        notify(`Vérification dry-run en cours sur ${patchSel.length} cible(s)…`, 'busy');
-        setConsoleByTarget({});
-        const placeholders = selectedHosts(patchSel).map((t) => ({
-            name: t.name,
-            kind: t.kind,
-            host: t.host,
-            updates: [],
-            reboot_required: false,
-        }));
-        setChecks(placeholders);
-        if (placeholders[0]) setSelectedPatchTarget(placeholders[0].name);
+        setRunningPatchNames(batch);
+        notify(`Vérification dry-run de ${batch.length} cible(s)…`, 'busy');
+        setConsoleByTarget((prev) => {
+            const next = {...prev};
+            for (const name of batch) next[name] = '';
+            return next;
+        });
+        if (batch[0] && (!selectedPatchTarget || !batch.includes(selectedPatchTarget))) {
+            setSelectedPatchTarget(batch[0]);
+        }
         try {
-            const res = await CheckUpdates(patchSel);
+            const res = await CheckUpdates(batch);
             const list = res ?? [];
-            setChecks(list);
+            setChecksByName((prev) => {
+                const next = {...prev};
+                for (const r of list) next[r.name] = r;
+                return next;
+            });
             const errCount = list.filter((r) => Boolean(r.error)).length;
             const totalUpd = list.reduce((acc, r) => acc + (r.updates?.length ?? 0), 0);
             const secUpd = list.reduce(
@@ -697,21 +640,22 @@ function App() {
             );
             notify(
                 errCount > 0
-                    ? `Check terminé avec ${errCount} erreur(s) — ${totalUpd} paquet(s) dont ${secUpd} de sécurité.`
-                    : `Check terminé — ${totalUpd} paquet(s) disponible(s) dont ${secUpd} correctif(s) de sécurité.`,
+                    ? `Vérification terminée avec ${errCount} erreur(s) (${totalUpd} paquets sur ce lot).`
+                    : `Lot vérifié (${list.length}) : ${totalUpd} paquet(s) dont ${secUpd} de sécurité.`,
                 errCount > 0 ? 'error' : 'success',
             );
             await refresh();
         } catch (err) {
             notify(String(err), 'error');
         } finally {
+            setRunningPatchNames([]);
             setBusy(false);
         }
     }
 
     function promptUpgrade(securityOnly: boolean) {
         if (patchSel.length === 0) {
-            notify('Sélectionnez au moins une cible à mettre à jour.', 'error');
+            notify('Cochez au moins une cible dans le tableau.', 'error');
             return;
         }
         setConfirmDialog({kind: 'upgrade', targetNames: [...patchSel], securityOnly});
@@ -720,38 +664,40 @@ function App() {
     async function executeUpgrade(targetNames: string[], securityOnly: boolean) {
         setConfirmDialog(null);
         setBusy(true);
+        setRunningPatchNames(targetNames);
         notify(
             securityOnly
-                ? `Application des correctifs de sécurité sur ${targetNames.length} cible(s)…`
-                : `Application complète des mises à jour sur ${targetNames.length} cible(s)…`,
+                ? `Application des correctifs sécurité sur ${targetNames.length} cible(s)…`
+                : `Mise à jour complète de ${targetNames.length} cible(s)…`,
             'busy',
         );
-        setConsoleByTarget({});
-        const placeholders = selectedHosts(targetNames).map((t) => ({
-            name: t.name,
-            kind: t.kind,
-            host: t.host,
-            updates: [],
-            reboot_required: false,
-        }));
-        setChecks(placeholders);
-        if (placeholders[0]) setSelectedPatchTarget(placeholders[0].name);
+        setConsoleByTarget((prev) => {
+            const next = {...prev};
+            for (const name of targetNames) next[name] = '';
+            return next;
+        });
+        if (targetNames[0]) setSelectedPatchTarget(targetNames[0]);
         try {
             const fn = securityOnly ? ApplySecurityUpdates : ApplyUpdates;
             const res = await fn(true, targetNames);
             const list = res ?? [];
-            setChecks(list);
+            setChecksByName((prev) => {
+                const next = {...prev};
+                for (const r of list) next[r.name] = r;
+                return next;
+            });
             const errCount = list.filter((r) => Boolean(r.error)).length;
             notify(
                 errCount > 0
-                    ? `Upgrade terminé avec ${errCount} erreur(s). Consultez la console SSH.`
-                    : `Upgrade ${securityOnly ? 'sécurité ' : ''}appliqué avec succès sur ${list.length} cible(s).`,
+                    ? `Mise à jour terminée avec ${errCount} erreur(s).`
+                    : `Mise à jour appliquée sur ${list.length} cible(s).`,
                 errCount > 0 ? 'error' : 'success',
             );
             await refresh();
         } catch (err) {
             notify(String(err), 'error');
         } finally {
+            setRunningPatchNames([]);
             setBusy(false);
         }
     }
@@ -759,67 +705,75 @@ function App() {
     async function executeReboot(targetNames: string[]) {
         setConfirmDialog(null);
         setBusy(true);
-        notify(`Envoi de l'ordre de redémarrage sur ${targetNames.length} cible(s)…`, 'busy');
+        setRunningPatchNames(targetNames);
+        notify(`Redémarrage de ${targetNames.length} cible(s)…`, 'busy');
         if (targetNames[0]) setSelectedPatchTarget(targetNames[0]);
         try {
             const res = await RebootTargets(true, targetNames);
             const list = res ?? [];
-            const byName = new Map(list.map((r) => [r.name, r]));
-            setChecks((prev) =>
-                prev.map((c) => {
-                    const rb = byName.get(c.name);
-                    if (!rb) return c;
-                    return {
-                        ...c,
-                        reboot_required: rb.error ? c.reboot_required : false,
-                        error: rb.error || c.error,
-                    };
-                }),
-            );
+            setChecksByName((prev) => {
+                const next = {...prev};
+                for (const rb of list) {
+                    const existing = next[rb.name];
+                    if (existing) {
+                        next[rb.name] = {
+                            ...existing,
+                            reboot_required: rb.error ? existing.reboot_required : false,
+                            error: rb.error || existing.error,
+                        };
+                    } else {
+                        next[rb.name] = rb;
+                    }
+                }
+                return next;
+            });
             const errCount = list.filter((r) => Boolean(r.error)).length;
             notify(
                 errCount > 0
                     ? `Redémarrage terminé avec ${errCount} erreur(s).`
-                    : `Redémarrage programmé sur ${list.length} machine(s) (coupure SSH en cours).`,
+                    : `Ordre de redémarrage envoyé à ${list.length} machine(s).`,
                 errCount > 0 ? 'error' : 'success',
             );
             await refresh();
         } catch (err) {
             notify(String(err), 'error');
         } finally {
+            setRunningPatchNames([]);
             setBusy(false);
         }
     }
 
     async function runInventory() {
         if (invSel.length === 0) {
-            notify('Sélectionnez au moins une cible à scanner.', 'error');
+            notify('Cochez au moins une cible dans le tableau.', 'error');
             return;
         }
+        const batch = [...invSel];
         setBusy(true);
-        notify(`Scan d'inventaire groupé en cours sur ${invSel.length} cible(s)…`, 'busy');
+        setRunningInvNames(batch);
+        notify(`Scan technologique sur ${batch.length} cible(s)…`, 'busy');
         try {
-            const res = await ScanInventory(invSel);
+            const res = await ScanInventory(batch);
             const list = res ?? [];
-            setInventory(list);
+            setInvByName((prev) => {
+                const next = {...prev};
+                for (const h of list) next[h.name] = h;
+                return next;
+            });
             const detected = list.reduce((acc, h) => acc + (h.techs?.length ?? 0), 0);
-            notify(`Inventaire terminé — ${detected} composant(s) détecté(s).`, 'success');
+            notify(`Scan terminé (${list.length} hôtes) : ${detected} composant(s) détecté(s).`, 'success');
             await refresh();
         } catch (err) {
             notify(String(err), 'error');
         } finally {
+            setRunningInvNames([]);
             setBusy(false);
         }
     }
 
     async function runExport(pickLocation: boolean) {
         setBusy(true);
-        notify(
-            pickLocation
-                ? "Choix de l'emplacement d'enregistrement…"
-                : 'Génération du rapport Excel sécurisé…',
-            'busy',
-        );
+        notify(pickLocation ? "Choix de l'emplacement…" : 'Génération du rapport Excel…', 'busy');
         try {
             const path = pickLocation
                 ? await ExportExcelAs(exportWithCheck)
@@ -829,7 +783,7 @@ function App() {
                 return;
             }
             setExportPath(path);
-            notify(`Rapport Excel enregistré : ${path}`, 'success');
+            notify(`Rapport enregistré : ${baseFileName(path)}`, 'success');
             await refresh();
         } catch (err) {
             notify(String(err), 'error');
@@ -852,7 +806,7 @@ function App() {
         if (!text) return;
         try {
             await navigator.clipboard.writeText(text);
-            notify(`Sortie console de « ${selectedPatchTarget} » copiée.`, 'success');
+            notify(`Console de « ${selectedPatchTarget} » copiée.`, 'success');
         } catch {
             notify('Impossible de copier dans le presse-papiers.', 'error');
         }
@@ -863,15 +817,148 @@ function App() {
         setConsoleByTarget((prev) => ({...prev, [selectedPatchTarget]: ''}));
     }
 
-    // Metrics
-    const enabledCount = useMemo(() => targets.filter((t) => t.enabled !== false).length, [targets]);
+    async function openHelperSetupModal() {
+        let pub = helperPubKey;
+        if (!pub) {
+            pub = await GetDefaultPublicKey().catch(() => '');
+            setHelperPubKey(pub);
+        }
+        const [script, pveScript] = await Promise.all([
+            GetHelperInstallScript(pub).catch(() => ''),
+            GetProxmoxHelperScript(pub).catch(() => ''),
+        ]);
+        setHelperScript(script);
+        setHelperProxmoxScript(pveScript);
+        setHelperDeployResults([]);
+        setPveDeployResults([]);
+        setPveDeployError('');
+        setShowHelperModal(true);
+    }
+
+    useEffect(() => {
+        if (!showHelperModal) return;
+        Promise.all([
+            GetHelperInstallScript(helperPubKey).catch(() => ''),
+            GetProxmoxHelperScript(helperPubKey).catch(() => ''),
+        ]).then(([s, pve]) => {
+            setHelperScript(s);
+            setHelperProxmoxScript(pve);
+        });
+    }, [showHelperModal, helperPubKey]);
+
+    async function copyTextToClipboard(text: string, successMsg: string) {
+        if (!text) return;
+        try {
+            await navigator.clipboard.writeText(text);
+            notify(successMsg, 'success');
+        } catch {
+            notify('Impossible de copier dans le presse-papiers.', 'error');
+        }
+    }
+
+    async function runProxmoxSSHHelperDeploy(pveForm: ProxmoxSSHDeployFormState) {
+        setBusy(true);
+        setPveDeployResults([]);
+        setPveDeployError('');
+        notify(`Connexion SSH au Proxmox ${pveForm.proxmoxHost} et déploiement LXC…`, 'busy');
+        try {
+            const res = await DeployHelperViaProxmox(
+                new executor.ProxmoxDeployRequest({
+                    proxmox_host: pveForm.proxmoxHost.trim(),
+                    proxmox_port: Number(pveForm.proxmoxPort) || 22,
+                    proxmox_user: pveForm.proxmoxUser.trim() || 'root',
+                    proxmox_pass: pveForm.proxmoxPass,
+                    proxmox_key: pveForm.proxmoxKey.trim(),
+                    proxmox_key_pass: pveForm.proxmoxKeyPass,
+                    public_key: helperPubKey.trim(),
+                    exclude_vmids: pveForm.excludeVMIDs.trim(),
+                    switch_mode: pveForm.switchMode,
+                }),
+            );
+            const list = res ?? [];
+            setPveDeployResults(list);
+            const okCount = list.filter((r) => r.success).length;
+            const errCount = list.length - okCount;
+            await refresh();
+            notify(
+                errCount > 0
+                    ? `Proxmox LXC : ${okCount} équipé(s), ${errCount} échec(s).`
+                    : `${okCount} conteneur(s) LXC équipé(s) via Proxmox !`,
+                errCount > 0 ? 'error' : 'success',
+            );
+        } catch (err) {
+            const msg = String(err);
+            setPveDeployError(msg);
+            notify(msg, 'error');
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function runBulkHelperDeploy(targetNames: string[], deployForm: HelperDeployFormState) {
+        if (targetNames.length === 0) {
+            notify('Sélectionnez au moins une cible.', 'error');
+            return;
+        }
+        setBusy(true);
+        setHelperDeployResults([]);
+        notify(`Déploiement SSH de pachingo-helper sur ${targetNames.length} cible(s)…`, 'busy');
+        try {
+            const res = await DeployHelper(
+                new executor.DeployHelperRequest({
+                    target_names: targetNames,
+                    public_key: helperPubKey.trim(),
+                    admin_user: deployForm.adminUser.trim(),
+                    admin_key: '',
+                    admin_pass: deployForm.adminPass,
+                    switch_mode: deployForm.switchMode,
+                }),
+            );
+            const list = res ?? [];
+            setHelperDeployResults(list);
+            const okCount = list.filter((r) => r.success).length;
+            const errCount = list.length - okCount;
+            await refresh();
+            notify(
+                errCount > 0
+                    ? `Déploiement terminé : ${okCount} équipée(s), ${errCount} échec(s).`
+                    : `Micro-sonde déployée et verrouillée sur ${okCount} cible(s).`,
+                errCount > 0 ? 'error' : 'success',
+            );
+        } catch (err) {
+            notify(String(err), 'error');
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    // Global tag catalog with active host counts
+    const tagStats = useMemo(() => {
+        const counts = new Map<string, number>();
+        for (const t of targets) {
+            for (const tag of t.tags ?? []) {
+                if (tag) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+            }
+        }
+        return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    }, [targets]);
+
+    const enabledTagStats = useMemo(() => {
+        const counts = new Map<string, number>();
+        for (const t of enabledTargets) {
+            for (const tag of t.tags ?? []) {
+                if (tag) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+            }
+        }
+        return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    }, [enabledTargets]);
+
+    // Parc SSH derived metrics & rows
+    const enabledCount = enabledTargets.length;
     const vmCount = useMemo(() => targets.filter((t) => t.kind === 'vm').length, [targets]);
     const lxcCount = useMemo(() => targets.filter((t) => t.kind === 'lxc').length, [targets]);
     const protectedSecretsCount = useMemo(
-        () =>
-            targets.filter((t) =>
-                Boolean(t.password_enc || t.sudo_password_enc || t.key_passphrase_enc),
-            ).length,
+        () => targets.filter((t) => Boolean(t.password_enc || t.sudo_password_enc || t.key_passphrase_enc)).length,
         [targets],
     );
 
@@ -881,31 +968,111 @@ function App() {
             if (targetFilter === 'enabled' && t.enabled === false) return false;
             if (targetFilter === 'vm' && t.kind !== 'vm') return false;
             if (targetFilter === 'lxc' && t.kind !== 'lxc') return false;
+            if (targetTagFilter && !(t.tags ?? []).includes(targetTagFilter)) return false;
             if (!q) return true;
             const hay = `${t.name} ${t.host} ${t.user ?? ''} ${t.jump_host ?? ''} ${(t.tags ?? []).join(' ')}`.toLowerCase();
             return hay.includes(q);
         });
-    }, [targets, targetFilter, targetSearch]);
+    }, [targets, targetFilter, targetTagFilter, targetSearch]);
+
+    // Unified Patch Fleet Rows & Metrics
+    const checksList = useMemo(
+        () => enabledTargets.map((t) => checksByName[t.name]).filter((c): c is HostResult => Boolean(c)),
+        [enabledTargets, checksByName],
+    );
 
     const totalUpdatesCount = useMemo(
-        () => checks.reduce((acc, c) => acc + (c.updates?.length ?? 0), 0),
-        [checks],
+        () => checksList.reduce((acc, c) => acc + (c.updates?.length ?? 0), 0),
+        [checksList],
     );
     const securityUpdatesCount = useMemo(
-        () =>
-            checks.reduce(
-                (acc, c) => acc + (c.updates ?? []).filter((u) => u.severity === 'security').length,
-                0,
-            ),
-        [checks],
+        () => checksList.reduce((acc, c) => acc + (c.updates ?? []).filter((u) => u.severity === 'security').length, 0),
+        [checksList],
     );
-    const rebootCount = useMemo(() => checks.filter((c) => c.reboot_required).length, [checks]);
-    const patchErrorCount = useMemo(() => checks.filter((c) => Boolean(c.error)).length, [checks]);
+    const rebootHosts = useMemo(
+        () => checksList.filter((c) => c.reboot_required).map((c) => c.name),
+        [checksList],
+    );
+    const patchErrorCount = useMemo(() => checksList.filter((c) => Boolean(c.error)).length, [checksList]);
+
+    const patchSelSet = useMemo(() => new Set(patchSel), [patchSel]);
+    const runningPatchSet = useMemo(() => new Set(runningPatchNames), [runningPatchNames]);
+
+    const filteredPatchRows = useMemo(() => {
+        const q = patchHostSearch.trim().toLowerCase();
+        return enabledTargets
+            .map((target) => {
+                const check = checksByName[target.name];
+                const updCount = check?.updates?.length ?? 0;
+                const secCount = (check?.updates ?? []).filter((u) => u.severity === 'security').length;
+                return {target, check, updCount, secCount};
+            })
+            .filter(({target, check, updCount, secCount}) => {
+                if (patchKindFilter !== 'all' && target.kind !== patchKindFilter) return false;
+                if (patchTagFilter && !(target.tags ?? []).includes(patchTagFilter)) return false;
+                if (patchStateFilter === 'updates' && updCount === 0) return false;
+                if (patchStateFilter === 'security' && secCount === 0) return false;
+                if (patchStateFilter === 'reboot' && !check?.reboot_required) return false;
+                if (patchStateFilter === 'error' && !check?.error) return false;
+                if (patchStateFilter === 'uptodate' && (!check || Boolean(check.error) || updCount > 0)) return false;
+                if (patchStateFilter === 'unchecked' && Boolean(check)) return false;
+                if (!q) return true;
+                const hay = `${target.name} ${target.host} ${check?.os ?? ''} ${(target.tags ?? []).join(' ')}`.toLowerCase();
+                return hay.includes(q);
+            });
+    }, [enabledTargets, checksByName, patchKindFilter, patchTagFilter, patchStateFilter, patchHostSearch]);
+
+    const patchVisibleNames = useMemo(() => filteredPatchRows.map((r) => r.target.name), [filteredPatchRows]);
+    const patchVisibleSelectedCount = useMemo(
+        () => patchVisibleNames.filter((n) => patchSelSet.has(n)).length,
+        [patchVisibleNames, patchSelSet],
+    );
+    const patchAllVisibleSelected =
+        patchVisibleNames.length > 0 && patchVisibleSelectedCount === patchVisibleNames.length;
+    const patchSomeVisibleSelected = patchVisibleSelectedCount > 0 && !patchAllVisibleSelected;
+    const patchHasActiveFilter =
+        patchKindFilter !== 'all' || patchTagFilter !== '' || patchStateFilter !== 'all' || patchHostSearch.trim() !== '';
+    const patchHiddenSelectedCount = patchSel.length - patchVisibleSelectedCount;
+
+    // Reboot button targets: checked hosts needing reboot, or all hosts needing reboot if none checked
+    const actionableRebootNames = useMemo(() => {
+        const checkedReboots = rebootHosts.filter((n) => patchSelSet.has(n));
+        return checkedReboots.length > 0 ? checkedReboots : rebootHosts;
+    }, [rebootHosts, patchSelSet]);
+
+    function toggleAllVisiblePatch() {
+        const visibleSet = new Set(patchVisibleNames);
+        if (patchAllVisibleSelected) {
+            setPatchSel((cur) => cur.filter((n) => !visibleSet.has(n)));
+        } else {
+            setPatchSel((cur) => Array.from(new Set([...cur, ...patchVisibleNames])));
+        }
+    }
+
+    function handlePatchRowCheck(idx: number, name: string, ev: MouseEvent<HTMLInputElement>) {
+        ev.stopPropagation();
+        const willSelect = !patchSelSet.has(name);
+        if (ev.shiftKey && lastPatchCheckIdx.current !== null) {
+            const start = Math.min(lastPatchCheckIdx.current, idx);
+            const end = Math.max(lastPatchCheckIdx.current, idx);
+            const rangeNames = filteredPatchRows.slice(start, end + 1).map((r) => r.target.name);
+            const rangeSet = new Set(rangeNames);
+            setPatchSel((cur) =>
+                willSelect
+                    ? Array.from(new Set([...cur, ...rangeNames]))
+                    : cur.filter((n) => !rangeSet.has(n)),
+            );
+        } else {
+            setPatchSel((cur) => (willSelect ? [...cur, name] : cur.filter((n) => n !== name)));
+        }
+        lastPatchCheckIdx.current = idx;
+    }
 
     const flatUpdates = useMemo(() => {
         const q = pkgSearch.trim().toLowerCase();
-        return checks.flatMap((c) =>
-            (c.updates ?? [])
+        return checksList.flatMap((c) => {
+            if (pkgOnlyFocusedHost && selectedPatchTarget && c.name !== selectedPatchTarget) return [];
+            return (c.updates ?? [])
                 .filter((u) => {
                     if (pkgOnlySecurity && u.severity !== 'security') return false;
                     if (!q) return true;
@@ -915,37 +1082,110 @@ function App() {
                         u.available_version.toLowerCase().includes(q)
                     );
                 })
-                .map((u) => ({host: c.name, ...u})),
-        );
-    }, [checks, pkgSearch, pkgOnlySecurity]);
+                .map((u) => ({host: c.name, ...u}));
+        });
+    }, [checksList, pkgSearch, pkgOnlySecurity, pkgOnlyFocusedHost, selectedPatchTarget]);
 
+    // Unified Inventory Fleet Rows & Metrics
+    const invList = useMemo(
+        () => enabledTargets.map((t) => invByName[t.name]).filter((h): h is HostInventory => Boolean(h)),
+        [enabledTargets, invByName],
+    );
     const totalTechsCount = useMemo(
-        () => inventory.reduce((acc, h) => acc + (h.techs?.length ?? 0), 0),
-        [inventory],
+        () => invList.reduce((acc, h) => acc + (h.techs?.length ?? 0), 0),
+        [invList],
     );
 
-    const filteredInventory = useMemo(() => {
+    const invSelSet = useMemo(() => new Set(invSel), [invSel]);
+    const runningInvSet = useMemo(() => new Set(runningInvNames), [runningInvNames]);
+
+    const filteredInvHostRows = useMemo(() => {
         const q = invSearch.trim().toLowerCase();
-        if (!q) return inventory;
-        return inventory
-            .map((h) => {
-                if (h.name.toLowerCase().includes(q) || (h.error && h.error.toLowerCase().includes(q))) {
-                    return h;
-                }
-                const matchingTechs = h.techs.filter((t) =>
-                    `${t.name} ${t.version} ${t.source} ${t.path ?? ''}`.toLowerCase().includes(q),
-                );
-                if (matchingTechs.length === 0) return null;
-                return {...h, techs: matchingTechs};
+        return enabledTargets
+            .map((target) => {
+                const inv = invByName[target.name];
+                const techs = inv?.techs ?? [];
+                return {target, inv, techs};
             })
-            .filter((h): h is HostInventory => h !== null);
-    }, [inventory, invSearch]);
+            .filter(({target, inv, techs}) => {
+                if (invKindFilter !== 'all' && target.kind !== invKindFilter) return false;
+                if (invTagFilter && !(target.tags ?? []).includes(invTagFilter)) return false;
+                if (invStateFilter === 'detected' && techs.length === 0) return false;
+                if (invStateFilter === 'empty' && (!inv || Boolean(inv.error) || techs.length > 0)) return false;
+                if (invStateFilter === 'error' && !inv?.error) return false;
+                if (invStateFilter === 'unscanned' && Boolean(inv)) return false;
+                if (!q) return true;
+                const techText = techs.map((t) => `${t.name} ${t.version} ${t.path ?? ''}`).join(' ');
+                const hay = `${target.name} ${target.host} ${(target.tags ?? []).join(' ')} ${techText}`.toLowerCase();
+                return hay.includes(q);
+            });
+    }, [enabledTargets, invByName, invKindFilter, invTagFilter, invStateFilter, invSearch]);
+
+    const invVisibleNames = useMemo(() => filteredInvHostRows.map((r) => r.target.name), [filteredInvHostRows]);
+    const invVisibleSelectedCount = useMemo(
+        () => invVisibleNames.filter((n) => invSelSet.has(n)).length,
+        [invVisibleNames, invSelSet],
+    );
+    const invAllVisibleSelected = invVisibleNames.length > 0 && invVisibleSelectedCount === invVisibleNames.length;
+    const invSomeVisibleSelected = invVisibleSelectedCount > 0 && !invAllVisibleSelected;
+    const invHasActiveFilter =
+        invKindFilter !== 'all' || invTagFilter !== '' || invStateFilter !== 'all' || invSearch.trim() !== '';
+    const invHiddenSelectedCount = invSel.length - invVisibleSelectedCount;
+
+    function toggleAllVisibleInv() {
+        const visibleSet = new Set(invVisibleNames);
+        if (invAllVisibleSelected) {
+            setInvSel((cur) => cur.filter((n) => !visibleSet.has(n)));
+        } else {
+            setInvSel((cur) => Array.from(new Set([...cur, ...invVisibleNames])));
+        }
+    }
+
+    function handleInvRowCheck(idx: number, name: string, ev: MouseEvent<HTMLInputElement>) {
+        ev.stopPropagation();
+        const willSelect = !invSelSet.has(name);
+        if (ev.shiftKey && lastInvCheckIdx.current !== null) {
+            const start = Math.min(lastInvCheckIdx.current, idx);
+            const end = Math.max(lastInvCheckIdx.current, idx);
+            const rangeNames = filteredInvHostRows.slice(start, end + 1).map((r) => r.target.name);
+            const rangeSet = new Set(rangeNames);
+            setInvSel((cur) =>
+                willSelect
+                    ? Array.from(new Set([...cur, ...rangeNames]))
+                    : cur.filter((n) => !rangeSet.has(n)),
+            );
+        } else {
+            setInvSel((cur) => (willSelect ? [...cur, name] : cur.filter((n) => n !== name)));
+        }
+        lastInvCheckIdx.current = idx;
+    }
+
+    const filteredInvComponents = useMemo(() => {
+        const q = invSearch.trim().toLowerCase();
+        return filteredInvHostRows.flatMap(({target, inv, techs}) => {
+            if (!inv || inv.error) return [];
+            return techs
+                .filter((t) => {
+                    if (!q) return true;
+                    return `${target.name} ${t.name} ${t.version} ${t.source} ${t.path ?? ''}`
+                        .toLowerCase()
+                        .includes(q);
+                })
+                .map((t) => ({host: target.name, kind: target.kind, ...t}));
+        });
+    }, [filteredInvHostRows, invSearch]);
 
     const filteredAudit = useMemo(() => {
         return [...audit].reverse().filter((e) => {
             if (auditFilter === 'failures') return !e.success;
             if (auditFilter === 'upgrade') return e.action.startsWith('upgrade');
-            if (auditFilter === 'config') return e.action.startsWith('config') || e.action.startsWith('hostkey') || e.action.startsWith('proxmox');
+            if (auditFilter === 'config') {
+                return (
+                    e.action.startsWith('config') ||
+                    e.action.startsWith('hostkey') ||
+                    e.action.startsWith('proxmox')
+                );
+            }
             return true;
         });
     }, [audit, auditFilter]);
@@ -953,177 +1193,522 @@ function App() {
     const activeConsoleText = selectedPatchTarget ? consoleByTarget[selectedPatchTarget] ?? '' : '';
 
     return (
-        <div className="app-shell">
-            <header className="top-bar">
-                <div className="top-inner">
-                    <div className="brand-block">
-                        <div className="logo-frame">
-                            <img className="logo" src={logo} alt="Logo PachinGo" />
-                        </div>
-                        <div className="brand-copy">
-                            <div className="brand-row">
-                                <p className="brand">
-                                    Pachin<span className="brand-go">Go</span>
-                                </p>
-                                <span className="led-pill" title="StrictHostKeyChecking, Bastion & AES-256-GCM">
-                                    <span className="led-dot" />
-                                    SSH Durci
-                                </span>
-                            </div>
-                            <p className="sub">Patch management &amp; inventaire multi-stack — VM / LXC / Proxmox</p>
-                        </div>
+        <div className="app-layout">
+            {busy && <div className="busy-line" aria-hidden="true" />}
+
+            {/* Left Minimalist Sidebar */}
+            <aside className="sidebar">
+                <div className="sidebar-top">
+                    <div className="brand-header">
+                        <img className="brand-mark" src={brandMark} alt="PachinGo" />
+                        <p className="brand-title">
+                            Pachin<span className="brand-accent">Go</span>
+                        </p>
                     </div>
 
-                    <nav className="nav" aria-label="Sections principales">
-                        <button
-                            type="button"
-                            className={tab === 'targets' ? 'nav-btn active' : 'nav-btn'}
-                            onClick={() => setTab('targets')}
-                        >
-                            Cibles
-                            <span className="nav-count">{targets.length}</span>
-                        </button>
-                        <button
-                            type="button"
-                            className={tab === 'patch' ? 'nav-btn active' : 'nav-btn'}
-                            onClick={() => setTab('patch')}
-                        >
-                            Patch
-                            {totalUpdatesCount > 0 && <span className="nav-count">{totalUpdatesCount}</span>}
-                        </button>
-                        <button
-                            type="button"
-                            className={tab === 'inventory' ? 'nav-btn active' : 'nav-btn'}
-                            onClick={() => setTab('inventory')}
-                        >
-                            Inventaire
-                            {totalTechsCount > 0 && <span className="nav-count">{totalTechsCount}</span>}
-                        </button>
-                        <button
-                            type="button"
-                            className={tab === 'export' ? 'nav-btn active' : 'nav-btn'}
-                            onClick={() => setTab('export')}
-                        >
-                            Export &amp; Audit
-                        </button>
-                    </nav>
-                </div>
-            </header>
+                    <div>
+                        <div className="nav-section-label">ESPACE</div>
+                        <nav className="sidebar-nav" aria-label="Navigation principale">
+                            <button
+                                type="button"
+                                className={tab === 'targets' ? 'nav-item active' : 'nav-item'}
+                                onClick={() => setTab('targets')}
+                            >
+                                <span className="nav-item-left">
+                                    <IconServer />
+                                    <span>Parc SSH</span>
+                                </span>
+                                <span className="nav-pill">{targets.length}</span>
+                            </button>
 
-            <div className="workspace">
-                <div className="context-strip">
-                    <div className="config-pill-group">
-                        <span className="config-label">YAML</span>
-                        <code className="config-path" title={configPath}>
-                            {configPath || 'Chargement…'}
-                        </code>
-                        <button type="button" className="ghost" disabled={busy} onClick={pickConfig}>
-                            Changer…
-                        </button>
+                            <button
+                                type="button"
+                                className={tab === 'patch' ? 'nav-item active' : 'nav-item'}
+                                onClick={() => setTab('patch')}
+                            >
+                                <span className="nav-item-left">
+                                    <IconShield />
+                                    <span>Correctifs</span>
+                                </span>
+                                {totalUpdatesCount > 0 && (
+                                    <span className={securityUpdatesCount > 0 ? 'nav-pill alert' : 'nav-pill'}>
+                                        {totalUpdatesCount}
+                                    </span>
+                                )}
+                            </button>
+
+                            <button
+                                type="button"
+                                className={tab === 'inventory' ? 'nav-item active' : 'nav-item'}
+                                onClick={() => setTab('inventory')}
+                            >
+                                <span className="nav-item-left">
+                                    <IconLayers />
+                                    <span>Inventaire</span>
+                                </span>
+                                {totalTechsCount > 0 && <span className="nav-pill">{totalTechsCount}</span>}
+                            </button>
+
+                            <button
+                                type="button"
+                                className={tab === 'export' ? 'nav-item active' : 'nav-item'}
+                                onClick={() => setTab('export')}
+                            >
+                                <span className="nav-item-left">
+                                    <IconFileText />
+                                    <span>Rapports &amp; Audit</span>
+                                </span>
+                            </button>
+                        </nav>
+                    </div>
+                </div>
+
+                <div className="sidebar-footer">
+                    <button
+                        type="button"
+                        className="config-switcher"
+                        disabled={busy}
+                        title={
+                            configPath
+                                ? `Fichier actif : ${configPath} (cliquer pour changer)`
+                                : 'Choisir un fichier YAML'
+                        }
+                        onClick={pickConfig}
+                    >
+                        <IconFolder />
+                        <span className="config-switcher-text">
+                            <span className="config-switcher-label">Configuration YAML</span>
+                            <span className="config-switcher-file">{baseFileName(configPath)}</span>
+                        </span>
+                    </button>
+
+                    <div className="sidebar-util-row">
                         <button
                             type="button"
-                            className="ghost"
+                            className="util-btn"
                             disabled={busy}
+                            title={
+                                globalSettings.jump_host
+                                    ? `Bastion actif : ${globalSettings.jump_host}`
+                                    : 'Paramètres SSH, Bastion & Scan'
+                            }
                             onClick={() => setShowSettingsModal(true)}
                         >
-                            Paramètres SSH &amp; Bastion…
+                            <IconSliders />
+                            <span>Paramètres SSH</span>
+                            {globalSettings.jump_host && <span className="bastion-dot" />}
+                        </button>
+
+                        <button
+                            type="button"
+                            className="util-btn icon-only"
+                            title={theme === 'dark' ? 'Passer en thème clair' : 'Passer en thème sombre'}
+                            aria-label="Basculer le thème clair ou sombre"
+                            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+                        >
+                            {theme === 'dark' ? <IconSun /> : <IconMoon />}
                         </button>
                     </div>
-                    <div className="security-badges">
-                        {globalSettings.jump_host && (
-                            <span className="sec-chip" title={`Bastion global: ${globalSettings.jump_host}`}>
-                                Bastion : {globalSettings.jump_host}
-                            </span>
-                        )}
-                        <span className="sec-chip emerald">known_hosts SHA-256</span>
-                        <span className="sec-chip">AES-256-GCM</span>
-                    </div>
                 </div>
+            </aside>
 
-                {status ? (
-                    <div className={`status-banner ${statusTone}`} role="status">
-                        <div className="status-content">
-                            {busy && <span className="spinner" aria-hidden="true" />}
-                            <span>{status}</span>
-                        </div>
-                        <div className="btn-row">
-                            {busy ? (
-                                <button type="button" className="danger sm" onClick={handleCancelOp}>
-                                    Stop / Annuler
-                                </button>
-                            ) : (
+            {/* Full-Width Main Workspace */}
+            <main className="main-area">
+                {tab === 'targets' && (
+                    <div className="view-stack">
+                        <header className="page-header">
+                            <div className="page-title-group">
+                                <h1 className="page-title">Parc SSH</h1>
+                                <p className="page-subtitle">
+                                    Machines virtuelles et conteneurs LXC déclarés dans{' '}
+                                    <span className="mono">{baseFileName(configPath)}</span>
+                                </p>
+                            </div>
+                            <div className="header-actions">
                                 <button
                                     type="button"
-                                    className="status-close"
-                                    aria-label="Fermer la notification"
-                                    onClick={() => setStatus('')}
+                                    className="btn btn-secondary"
+                                    onClick={openHelperSetupModal}
+                                    title="Script d'installation Linux du compte verrouillé pachingo-helper"
                                 >
-                                    ×
+                                    <IconShield />
+                                    <span>Micro-sonde</span>
                                 </button>
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    disabled={busy}
+                                    onClick={() => setShowProxmoxModal(true)}
+                                >
+                                    <IconCloud />
+                                    <span>Proxmox VE</span>
+                                </button>
+                                <button type="button" className="btn btn-primary" onClick={openCreateDrawer}>
+                                    <IconPlus />
+                                    <span>Nouvelle cible</span>
+                                </button>
+                            </div>
+                        </header>
+
+                        {targets.length > 0 && (
+                            <div className="stat-strip">
+                                <div className="stat-cell">
+                                    <span className="stat-label">Hôtes configurés</span>
+                                    <span className="stat-value">{targets.length}</span>
+                                </div>
+                                <div className="stat-cell">
+                                    <span className="stat-label">
+                                        <span className="dot" /> Actives
+                                    </span>
+                                    <span className="stat-value">{enabledCount}</span>
+                                </div>
+                                <div className="stat-cell">
+                                    <span className="stat-label">VM / LXC</span>
+                                    <span className="stat-value">
+                                        {vmCount}{' '}
+                                        <span className="faint" style={{fontWeight: 400}}>
+                                            /
+                                        </span>{' '}
+                                        {lxcCount}
+                                    </span>
+                                </div>
+                                <div className="stat-cell">
+                                    <span className="stat-label">Secrets chiffrés</span>
+                                    <span className="stat-value">{protectedSecretsCount}</span>
+                                </div>
+                            </div>
+                        )}
+
+                        <div className="surface-card">
+                            <div className="card-toolbar">
+                                <div className="toolbar-group">
+                                    <div className="segmented" role="tablist" aria-label="Filtrer par type">
+                                        {(
+                                            [
+                                                ['all', 'Toutes'],
+                                                ['enabled', 'Actives'],
+                                                ['vm', 'VM'],
+                                                ['lxc', 'LXC'],
+                                            ] as const
+                                        ).map(([key, label]) => (
+                                            <button
+                                                key={key}
+                                                type="button"
+                                                className={targetFilter === key ? 'seg-btn active' : 'seg-btn'}
+                                                onClick={() => setTargetFilter(key)}
+                                            >
+                                                {label}
+                                            </button>
+                                        ))}
+                                    </div>
+
+                                    {tagStats.length > 0 && (
+                                        <select
+                                            className="filter-select"
+                                            value={targetTagFilter}
+                                            onChange={(e) => setTargetTagFilter(e.target.value)}
+                                            aria-label="Filtrer par tag"
+                                        >
+                                            <option value="">Tous les tags</option>
+                                            {tagStats.map(([tag, count]) => (
+                                                <option key={tag} value={tag}>
+                                                    #{tag} ({count})
+                                                </option>
+                                            ))}
+                                        </select>
+                                    )}
+                                </div>
+
+                                <div className="search-box">
+                                    <IconSearch />
+                                    <input
+                                        className="search-input"
+                                        type="search"
+                                        placeholder="Rechercher un hôte, IP, tag…"
+                                        value={targetSearch}
+                                        onChange={(e) => setTargetSearch(e.target.value)}
+                                    />
+                                </div>
+                            </div>
+
+                            {filteredTargets.length === 0 ? (
+                                <div className="empty-state">
+                                    <div className="empty-icon">
+                                        <IconServer />
+                                    </div>
+                                    <p className="empty-title">
+                                        {targets.length === 0 ? 'Aucune cible SSH configurée' : 'Aucun résultat'}
+                                    </p>
+                                    <p className="empty-desc">
+                                        {targets.length === 0
+                                            ? 'Ajoutez manuellement votre première machine ou importez vos hôtes depuis un cluster Proxmox VE.'
+                                            : 'Aucune cible ne correspond aux critères de recherche actuels.'}
+                                    </p>
+                                    {targets.length === 0 && (
+                                        <div className="header-actions" style={{marginTop: '6px'}}>
+                                            <button
+                                                type="button"
+                                                className="btn btn-secondary"
+                                                onClick={() => setShowProxmoxModal(true)}
+                                            >
+                                                <IconCloud />
+                                                <span>Importer Proxmox VE</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className="btn btn-primary"
+                                                onClick={openCreateDrawer}
+                                            >
+                                                <IconPlus />
+                                                <span>Nouvelle cible</span>
+                                            </button>
+                                        </div>
+                                    )}
+                                </div>
+                            ) : (
+                                <div className="table-scroll bounded">
+                                    <table className="data-table">
+                                        <thead>
+                                            <tr>
+                                                <th>Hôte ({filteredTargets.length})</th>
+                                                <th>Type</th>
+                                                <th>Point d&apos;accès SSH</th>
+                                                <th>Authentification</th>
+                                                <th className="col-right">Actions</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {filteredTargets.map((t) => {
+                                                const isActive = t.enabled !== false;
+                                                const hasKey = Boolean(t.private_key);
+                                                const hasKeyPass = Boolean(t.key_passphrase_enc);
+                                                const hasSudo = Boolean(t.sudo_password_enc);
+                                                const hasSSHPass = Boolean(t.password_enc);
+                                                const tags = t.tags ?? [];
+
+                                                return (
+                                                    <tr
+                                                        key={t.name}
+                                                        className={`clickable ${isActive ? '' : 'disabled-row'}`}
+                                                        onClick={() => openEditDrawer(t)}
+                                                    >
+                                                        <td>
+                                                            <div className="host-primary">
+                                                                <span
+                                                                    className={isActive ? 'dot' : 'dot off'}
+                                                                    title={isActive ? 'Active' : 'Désactivée'}
+                                                                />
+                                                                <span className="host-name">{t.name}</span>
+                                                                {tags.length > 0 && (
+                                                                    <span className="inline-tags">
+                                                                        {tags.slice(0, 3).map((tag) => (
+                                                                            <span key={tag} className="tag-pill">
+                                                                                {tag}
+                                                                            </span>
+                                                                        ))}
+                                                                        {tags.length > 3 && (
+                                                                            <span className="tag-pill">
+                                                                                +{tags.length - 3}
+                                                                            </span>
+                                                                        )}
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                        </td>
+                                                        <td>
+                                                            <span className="pill pill-upper">{t.kind}</span>
+                                                            {t.package_manager && (
+                                                                <span
+                                                                    className="mono faint"
+                                                                    style={{marginLeft: '6px'}}
+                                                                >
+                                                                    {t.package_manager}
+                                                                </span>
+                                                            )}
+                                                        </td>
+                                                        <td className="mono">
+                                                            <span>
+                                                                {t.user ? `${t.user}@` : ''}
+                                                                {t.host}
+                                                                {t.port && t.port !== 22 ? `:${t.port}` : ''}
+                                                            </span>
+                                                            {t.jump_host && (
+                                                                <span
+                                                                    className="faint"
+                                                                    style={{marginLeft: '8px', fontSize: '11.5px'}}
+                                                                >
+                                                                    via {t.jump_host}
+                                                                </span>
+                                                            )}
+                                                        </td>
+                                                        <td>
+                                                            <div style={{display: 'flex', gap: '5px', flexWrap: 'wrap'}}>
+                                                                {(t.mode
+                                                                    ? t.mode === 'helper'
+                                                                    : globalSettings.default_mode === 'helper') && (
+                                                                    <span
+                                                                        className="pill pill-accent"
+                                                                        title="Exécution verrouillée via /usr/local/sbin/pachingo-helper"
+                                                                    >
+                                                                        Micro-sonde
+                                                                    </span>
+                                                                )}
+                                                                {hasKey && (
+                                                                    <span className="pill">
+                                                                        {hasKeyPass ? 'Clé + Passphrase' : 'Clé SSH'}
+                                                                    </span>
+                                                                )}
+                                                                {hasSudo && <span className="pill">Sudo</span>}
+                                                                {hasSSHPass && (
+                                                                    <span className="pill pill-warn">Mot de passe</span>
+                                                                )}
+                                                                {!hasKey && !hasSudo && !hasSSHPass && (
+                                                                    <span className="faint" style={{fontSize: '12px'}}>
+                                                                        Agent / Défaut
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                        </td>
+                                                        <td
+                                                            className="col-right"
+                                                            onClick={(ev) => ev.stopPropagation()}
+                                                        >
+                                                            <div className="row-actions">
+                                                                <button
+                                                                    type="button"
+                                                                    className="btn btn-ghost btn-icon"
+                                                                    title="Empreinte SSH SHA-256 (known_hosts)"
+                                                                    onClick={() => openHostKeyModal(t.name)}
+                                                                >
+                                                                    <IconKey />
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    className="btn btn-ghost btn-icon"
+                                                                    title="Modifier la cible"
+                                                                    onClick={() => openEditDrawer(t)}
+                                                                >
+                                                                    <IconEdit />
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    className="btn btn-danger-ghost btn-icon"
+                                                                    title="Supprimer la cible"
+                                                                    onClick={() =>
+                                                                        setConfirmDialog({
+                                                                            kind: 'delete',
+                                                                            targetName: t.name,
+                                                                        })
+                                                                    }
+                                                                >
+                                                                    <IconTrash />
+                                                                </button>
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                );
+                                            })}
+                                        </tbody>
+                                    </table>
+                                </div>
                             )}
                         </div>
                     </div>
-                ) : null}
+                )}
 
-                <main>
-                    {tab === 'targets' && (
-                        <section className="panel">
-                            <div className="panel-head">
-                                <div>
-                                    <h1>Parc de cibles SSH</h1>
-                                    <p className="lead">
-                                        Gérez vos VM et LXC, importez automatiquement depuis un cluster Proxmox VE, et
-                                        approuvez les empreintes `known_hosts` en SHA-256.
-                                    </p>
-                                </div>
-                                <div className="btn-row">
+                {tab === 'patch' && (
+                    <div className="view-stack">
+                        <header className="page-header">
+                            <div className="page-title-group">
+                                <h1 className="page-title">Correctifs &amp; Mises à jour</h1>
+                                <p className="page-subtitle">
+                                    Cochez ou filtrez vos machines directement dans le tableau, puis lancez l&apos;action sur la sélection
+                                </p>
+                            </div>
+                            <div className="header-actions">
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    disabled={busy || patchSel.length === 0}
+                                    onClick={runCheck}
+                                >
+                                    <IconRefresh />
+                                    <span>Vérifier ({patchSel.length})</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    disabled={busy || patchSel.length === 0}
+                                    onClick={() => promptUpgrade(true)}
+                                >
+                                    <IconShield />
+                                    <span>Patchs Sécurité ({patchSel.length})</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    disabled={busy || patchSel.length === 0}
+                                    onClick={() => promptUpgrade(false)}
+                                >
+                                    <span>Tout mettre à jour ({patchSel.length})…</span>
+                                </button>
+                                {actionableRebootNames.length > 0 && (
                                     <button
                                         type="button"
-                                        className="secondary"
+                                        className="btn btn-danger"
                                         disabled={busy}
-                                        onClick={() => setShowProxmoxModal(true)}
+                                        onClick={() =>
+                                            setConfirmDialog({
+                                                kind: 'reboot',
+                                                targetNames: actionableRebootNames,
+                                            })
+                                        }
                                     >
-                                        Importer Proxmox VE…
+                                        <IconPower />
+                                        <span>Redémarrer ({actionableRebootNames.length})</span>
                                     </button>
-                                    <button type="button" onClick={startCreate}>
-                                        + Nouvelle cible
-                                    </button>
-                                </div>
+                                )}
                             </div>
+                        </header>
 
-                            <div className="kpi-grid">
-                                <div className="kpi-card">
-                                    <span className="kpi-label">Total configuré</span>
-                                    <span className="kpi-value">{targets.length}</span>
-                                    <span className="kpi-sub">Hôtes déclarés dans le YAML</span>
-                                </div>
-                                <div className="kpi-card emerald">
-                                    <span className="kpi-label">Cibles actives</span>
-                                    <span className="kpi-value">{enabledCount}</span>
-                                    <span className="kpi-sub">Prêtes pour check &amp; inventaire</span>
-                                </div>
-                                <div className="kpi-card cyan">
-                                    <span className="kpi-label">Topologie VM / LXC</span>
-                                    <span className="kpi-value">
-                                        {vmCount} / {lxcCount}
+                        {checksList.length > 0 && (
+                            <div className="stat-strip">
+                                <div className="stat-cell">
+                                    <span className="stat-label">
+                                        Hôtes vérifiés ({checksList.length}/{enabledCount})
                                     </span>
-                                    <span className="kpi-sub">Machines virtuelles vs conteneurs</span>
+                                    <span className="stat-value">{totalUpdatesCount} paquets</span>
                                 </div>
-                                <div className="kpi-card">
-                                    <span className="kpi-label">Cibles avec secrets</span>
-                                    <span className="kpi-value">{protectedSecretsCount}</span>
-                                    <span className="kpi-sub">Clé / Sudo / SSH séparés &amp; chiffrés</span>
+                                <div className="stat-cell">
+                                    <span className="stat-label">Correctifs sécurité</span>
+                                    <span className={securityUpdatesCount > 0 ? 'stat-value danger' : 'stat-value ok'}>
+                                        {securityUpdatesCount}
+                                    </span>
+                                </div>
+                                <div className="stat-cell">
+                                    <span className="stat-label">Redémarrage requis</span>
+                                    <span className={rebootHosts.length > 0 ? 'stat-value warn' : 'stat-value'}>
+                                        {rebootHosts.length}
+                                    </span>
+                                </div>
+                                <div className="stat-cell">
+                                    <span className="stat-label">Erreurs SSH / PM</span>
+                                    <span className={patchErrorCount > 0 ? 'stat-value danger' : 'stat-value'}>
+                                        {patchErrorCount}
+                                    </span>
                                 </div>
                             </div>
+                        )}
 
-                            <div className="split">
-                                <div className="table-card">
-                                    <div className="table-card-head">
-                                        <div className="filter-group">
+                        <div className="patch-grid">
+                            <div className="surface-card">
+                                {/* Unified Multi-Criteria Filter Bar */}
+                                <div className="card-toolbar">
+                                    <div className="toolbar-group">
+                                        <div className="segmented" role="tablist" aria-label="Type de cible">
                                             {(
                                                 [
-                                                    ['all', 'Toutes'],
-                                                    ['enabled', 'Actives'],
+                                                    ['all', 'Tous'],
                                                     ['vm', 'VM'],
                                                     ['lxc', 'LXC'],
                                                 ] as const
@@ -1131,678 +1716,403 @@ function App() {
                                                 <button
                                                     key={key}
                                                     type="button"
-                                                    className={targetFilter === key ? 'ghost active' : 'ghost'}
-                                                    onClick={() => setTargetFilter(key)}
+                                                    className={patchKindFilter === key ? 'seg-btn active' : 'seg-btn'}
+                                                    onClick={() => setPatchKindFilter(key)}
                                                 >
                                                     {label}
                                                 </button>
                                             ))}
                                         </div>
+
+                                        {enabledTagStats.length > 0 && (
+                                            <select
+                                                className="filter-select"
+                                                value={patchTagFilter}
+                                                onChange={(e) => setPatchTagFilter(e.target.value)}
+                                                aria-label="Filtrer par tag"
+                                            >
+                                                <option value="">Tous les tags</option>
+                                                {enabledTagStats.map(([tag, count]) => (
+                                                    <option key={tag} value={tag}>
+                                                        #{tag} ({count})
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        )}
+
+                                        <select
+                                            className="filter-select"
+                                            value={patchStateFilter}
+                                            onChange={(e) => setPatchStateFilter(e.target.value as PatchStateFilter)}
+                                            aria-label="Filtrer par état"
+                                        >
+                                            <option value="all">Tous les états</option>
+                                            <option value="updates">MAJ disponibles</option>
+                                            <option value="security">Sécurité critique</option>
+                                            <option value="reboot">Reboot requis</option>
+                                            <option value="error">En erreur</option>
+                                            <option value="uptodate">À jour</option>
+                                            <option value="unchecked">Non vérifiés</option>
+                                        </select>
+                                    </div>
+
+                                    <div className="search-box">
+                                        <IconSearch />
                                         <input
                                             className="search-input"
+                                            style={{minWidth: '185px'}}
                                             type="search"
-                                            placeholder="Rechercher nom, IP, bastion, tag…"
-                                            value={targetSearch}
-                                            onChange={(e) => setTargetSearch(e.target.value)}
+                                            placeholder="Filtrer nom, IP, OS, tag…"
+                                            value={patchHostSearch}
+                                            onChange={(e) => setPatchHostSearch(e.target.value)}
                                         />
-                                    </div>
-                                    <div className="table-wrap">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th>Cible</th>
-                                                    <th>Type</th>
-                                                    <th>Connexion</th>
-                                                    <th>Authentification</th>
-                                                    <th className="actions">Actions</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {filteredTargets.length === 0 ? (
-                                                    <tr>
-                                                        <td colSpan={5} className="empty-cell">
-                                                            {targets.length === 0
-                                                                ? 'Aucune cible configurée — ajoutez-en une ou importez depuis Proxmox VE.'
-                                                                : 'Aucune cible ne correspond à votre filtre.'}
-                                                        </td>
-                                                    </tr>
-                                                ) : (
-                                                    filteredTargets.map((t) => {
-                                                        const isActive = t.enabled !== false;
-                                                        const hasKey = Boolean(t.private_key);
-                                                        const hasKeyPass = Boolean(t.key_passphrase_enc);
-                                                        const hasSudo = Boolean(t.sudo_password_enc);
-                                                        const hasSSHPass = Boolean(t.password_enc);
-                                                        return (
-                                                            <tr key={t.name} className={isActive ? '' : 'row-disabled'}>
-                                                                <td>
-                                                                    <div className="host-cell">
-                                                                        <span
-                                                                            className={
-                                                                                isActive ? 'state-dot' : 'state-dot off'
-                                                                            }
-                                                                            title={isActive ? 'Activée' : 'Désactivée'}
-                                                                        />
-                                                                        <span>{t.name}</span>
-                                                                    </div>
-                                                                    {(t.tags?.length ?? 0) > 0 && (
-                                                                        <div className="tag-list">
-                                                                            {(t.tags ?? []).map((tag) => (
-                                                                                <span key={tag} className="tag-chip">
-                                                                                    {tag}
-                                                                                </span>
-                                                                            ))}
-                                                                        </div>
-                                                                    )}
-                                                                </td>
-                                                                <td>
-                                                                    <span
-                                                                        className={
-                                                                            t.kind === 'lxc'
-                                                                                ? 'badge badge-lxc'
-                                                                                : 'badge badge-vm'
-                                                                        }
-                                                                    >
-                                                                        {t.kind}
-                                                                    </span>
-                                                                    {t.package_manager && (
-                                                                        <div style={{marginTop: '0.25rem'}}>
-                                                                            <span className="badge badge-neutral mono">
-                                                                                {t.package_manager}
-                                                                            </span>
-                                                                        </div>
-                                                                    )}
-                                                                </td>
-                                                                <td className="mono">
-                                                                    <div>
-                                                                        {t.user ? `${t.user}@` : ''}
-                                                                        {t.host}
-                                                                        {t.port && t.port !== 22 ? `:${t.port}` : ''}
-                                                                    </div>
-                                                                    {t.jump_host && (
-                                                                        <div className="muted" style={{fontSize: '0.73rem'}}>
-                                                                            via {t.jump_host}
-                                                                        </div>
-                                                                    )}
-                                                                </td>
-                                                                <td>
-                                                                    <div className="tag-list" style={{marginTop: 0}}>
-                                                                        {hasKey && (
-                                                                            <span className="badge badge-ok">
-                                                                                {hasKeyPass ? 'Clé + Passphrase' : 'Clé SSH'}
-                                                                            </span>
-                                                                        )}
-                                                                        {hasSudo && (
-                                                                            <span className="badge badge-cyan">
-                                                                                Sudo dédié
-                                                                            </span>
-                                                                        )}
-                                                                        {hasSSHPass && (
-                                                                            <span className="badge badge-warn">
-                                                                                Pass SSH
-                                                                            </span>
-                                                                        )}
-                                                                        {!hasKey && !hasSudo && !hasSSHPass && (
-                                                                            <span className="badge badge-neutral">
-                                                                                Agent / Défaut
-                                                                            </span>
-                                                                        )}
-                                                                    </div>
-                                                                </td>
-                                                                <td className="actions">
-                                                                    <div className="actions-inner">
-                                                                        <button
-                                                                            type="button"
-                                                                            className="ghost"
-                                                                            title="Inspecter ou approuver l'empreinte SSH SHA-256"
-                                                                            onClick={() => openHostKeyModal(t.name)}
-                                                                        >
-                                                                            Clé SSH
-                                                                        </button>
-                                                                        <button
-                                                                            type="button"
-                                                                            className="secondary sm"
-                                                                            onClick={() => startEdit(t)}
-                                                                        >
-                                                                            Éditer
-                                                                        </button>
-                                                                        <button
-                                                                            type="button"
-                                                                            className="danger"
-                                                                            onClick={() =>
-                                                                                setConfirmDialog({
-                                                                                    kind: 'delete',
-                                                                                    targetName: t.name,
-                                                                                })
-                                                                            }
-                                                                        >
-                                                                            Suppr.
-                                                                        </button>
-                                                                    </div>
-                                                                </td>
-                                                            </tr>
-                                                        );
-                                                    })
-                                                )}
-                                            </tbody>
-                                        </table>
                                     </div>
                                 </div>
 
-                                <form className="form-card" onSubmit={onSave}>
-                                    <div className="form-card-head">
-                                        <h2>{editing ? `Modifier « ${form.name} »` : 'Ajouter une cible'}</h2>
-                                        {editing && (
-                                            <button type="button" className="ghost" onClick={startCreate}>
-                                                Annuler
-                                            </button>
-                                        )}
-                                    </div>
-
-                                    <label className="field">
-                                        Nom unique
-                                        <input
-                                            required
-                                            placeholder="ex. web-prod-01"
-                                            value={form.name}
-                                            disabled={editing}
-                                            onChange={(e) => setForm({...form, name: e.target.value})}
-                                        />
-                                    </label>
-
-                                    <div className="form-grid-2">
-                                        <label className="field">
-                                            Type d&apos;hôte
-                                            <select
-                                                value={form.kind}
-                                                onChange={(e) => setForm({...form, kind: e.target.value})}
-                                            >
-                                                <option value="vm">VM (QEMU / KVM)</option>
-                                                <option value="lxc">LXC (Conteneur)</option>
-                                            </select>
-                                        </label>
-                                        <label className="field">
-                                            Gestionnaire de paquets
-                                            <select
-                                                value={form.package_manager || ''}
-                                                onChange={(e) =>
-                                                    setForm({...form, package_manager: e.target.value})
-                                                }
-                                            >
-                                                <option value="">Détection auto</option>
-                                                <option value="apt">apt (Debian / Ubuntu)</option>
-                                                <option value="dnf">dnf (RHEL / Fedora)</option>
-                                                <option value="yum">yum (CentOS / RHEL)</option>
-                                                <option value="apk">apk (Alpine)</option>
-                                            </select>
-                                        </label>
-                                    </div>
-
-                                    <div className="form-grid-host">
-                                        <label className="field">
-                                            Hôte / Adresse IP
-                                            <input
-                                                required
-                                                placeholder="10.0.0.11 ou srv.lan"
-                                                value={form.host}
-                                                onChange={(e) => setForm({...form, host: e.target.value})}
-                                            />
-                                        </label>
-                                        <label className="field">
-                                            Port SSH
-                                            <input
-                                                type="number"
-                                                min={1}
-                                                max={65535}
-                                                value={form.port || 22}
-                                                onChange={(e) =>
-                                                    setForm({...form, port: Number(e.target.value)})
-                                                }
-                                            />
-                                        </label>
-                                    </div>
-
-                                    <div className="form-grid-2">
-                                        <label className="field">
-                                            Utilisateur SSH
-                                            <input
-                                                placeholder="deploy / root"
-                                                value={form.user || ''}
-                                                onChange={(e) => setForm({...form, user: e.target.value})}
-                                            />
-                                        </label>
-                                        <label className="field">
-                                            Bastion / ProxyJump (optionnel)
-                                            <input
-                                                placeholder="ops@bastion.lan:22"
-                                                value={form.jump_host || ''}
-                                                onChange={(e) =>
-                                                    setForm({...form, jump_host: e.target.value})
-                                                }
-                                            />
-                                        </label>
-                                    </div>
-
-                                    <label className="field">
-                                        Clé privée SSH
-                                        <input
-                                            placeholder="~/.ssh/id_ed25519"
-                                            value={form.private_key || ''}
-                                            onChange={(e) => setForm({...form, private_key: e.target.value})}
-                                        />
-                                    </label>
-
-                                    <div className="secret-box">
-                                        <div className="picker-top">
-                                            <strong style={{fontSize: '0.82rem'}}>
-                                                Secrets séparés (AES-256-GCM)
-                                            </strong>
-                                            <button
-                                                type="button"
-                                                className="ghost"
-                                                onClick={() => setShowSecrets((v) => !v)}
-                                            >
-                                                {showSecrets ? 'Masquer' : 'Afficher'}
-                                            </button>
+                                {/* Compact Selection Context Bar */}
+                                {enabledTargets.length > 0 && (
+                                    <div className="selection-bar">
+                                        <div className="selection-bar-left">
+                                            <span>
+                                                <span className="selection-count">{patchSel.length}</span> sur{' '}
+                                                {enabledTargets.length} cochée{patchSel.length > 1 ? 's' : ''}
+                                            </span>
+                                            {patchHasActiveFilter && (
+                                                <span className="faint">
+                                                    · {filteredPatchRows.length} affichée
+                                                    {filteredPatchRows.length > 1 ? 's' : ''}
+                                                </span>
+                                            )}
+                                            {patchHasActiveFilter &&
+                                                filteredPatchRows.length > 0 &&
+                                                (patchHiddenSelectedCount > 0 || !patchAllVisibleSelected) && (
+                                                    <button
+                                                        type="button"
+                                                        className="link-btn"
+                                                        disabled={busy}
+                                                        onClick={() => setPatchSel([...patchVisibleNames])}
+                                                    >
+                                                        Cibler uniquement ces {filteredPatchRows.length} filtrées
+                                                    </button>
+                                                )}
                                         </div>
 
-                                        <label className="field">
-                                            <span>Passphrase de clé privée (si clé chiffrée)</span>
-                                            <input
-                                                type={showSecrets ? 'text' : 'password'}
-                                                autoComplete="new-password"
-                                                disabled={clearKeyPass}
-                                                placeholder={
-                                                    editing && hasStoredKeyPass
-                                                        ? '•••••••• (passphrase enregistrée)'
-                                                        : 'Vide si clé sans passphrase'
-                                                }
-                                                value={form.key_passphrase || ''}
-                                                onChange={(e) =>
-                                                    setForm({...form, key_passphrase: e.target.value})
-                                                }
-                                            />
-                                        </label>
-                                        {editing && hasStoredKeyPass && (
-                                            <label className="check-row">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={clearKeyPass}
-                                                    onChange={(e) => setClearKeyPass(e.target.checked)}
-                                                />
-                                                Supprimer la passphrase de clé enregistrée
-                                            </label>
-                                        )}
-
-                                        <label className="field">
-                                            <span>Secret sudo dédié (`sudo_password_enc`)</span>
-                                            <input
-                                                type={showSecrets ? 'text' : 'password'}
-                                                autoComplete="new-password"
-                                                disabled={clearSudoPass}
-                                                placeholder={
-                                                    editing && hasStoredSudoPass
-                                                        ? '•••••••• (secret sudo enregistré)'
-                                                        : 'Pour sudo -S sans activer le pass SSH'
-                                                }
-                                                value={form.sudo_password || ''}
-                                                onChange={(e) =>
-                                                    setForm({...form, sudo_password: e.target.value})
-                                                }
-                                            />
-                                        </label>
-                                        {editing && hasStoredSudoPass && (
-                                            <label className="check-row">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={clearSudoPass}
-                                                    onChange={(e) => setClearSudoPass(e.target.checked)}
-                                                />
-                                                Supprimer le secret sudo enregistré
-                                            </label>
-                                        )}
-
-                                        <label className="field">
-                                            <span>Mot de passe de connexion SSH (repli `password_enc`)</span>
-                                            <input
-                                                type={showSecrets ? 'text' : 'password'}
-                                                autoComplete="new-password"
-                                                disabled={clearSSHPass}
-                                                placeholder={
-                                                    editing && hasStoredSSHPass
-                                                        ? '•••••••• (mot de passe SSH enregistré)'
-                                                        : 'Déconseillé si clé SSH disponible'
-                                                }
-                                                value={form.ssh_password || ''}
-                                                onChange={(e) =>
-                                                    setForm({...form, ssh_password: e.target.value})
-                                                }
-                                            />
-                                        </label>
-                                        {editing && hasStoredSSHPass && (
-                                            <label className="check-row">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={clearSSHPass}
-                                                    onChange={(e) => setClearSSHPass(e.target.checked)}
-                                                />
-                                                Supprimer le mot de passe SSH enregistré
-                                            </label>
-                                        )}
+                                        <div className="toolbar-group" style={{gap: '10px'}}>
+                                            {patchHasActiveFilter && (
+                                                <button
+                                                    type="button"
+                                                    className="link-btn"
+                                                    onClick={() => {
+                                                        setPatchKindFilter('all');
+                                                        setPatchTagFilter('');
+                                                        setPatchStateFilter('all');
+                                                        setPatchHostSearch('');
+                                                    }}
+                                                >
+                                                    Réinitialiser filtres
+                                                </button>
+                                            )}
+                                            {patchSel.length > 0 ? (
+                                                <button
+                                                    type="button"
+                                                    className="link-btn"
+                                                    disabled={busy}
+                                                    onClick={() => setPatchSel([])}
+                                                >
+                                                    Tout décocher
+                                                </button>
+                                            ) : (
+                                                <button
+                                                    type="button"
+                                                    className="link-btn"
+                                                    disabled={busy}
+                                                    onClick={() => setPatchSel(enabledTargets.map((t) => t.name))}
+                                                >
+                                                    Tout cocher ({enabledTargets.length})
+                                                </button>
+                                            )}
+                                        </div>
                                     </div>
+                                )}
 
-                                    <label className="field">
-                                        Tags (virgules)
-                                        <input
-                                            placeholder="prod, web, proxmox"
-                                            value={tagsInput}
-                                            onChange={(e) => setTagsInput(e.target.value)}
-                                        />
-                                    </label>
-
-                                    <label className="check-row">
-                                        <input
-                                            type="checkbox"
-                                            checked={form.enabled !== false}
-                                            onChange={(e) => setForm({...form, enabled: e.target.checked})}
-                                        />
-                                        Cible activée
-                                    </label>
-
-                                    <button type="submit" disabled={busy}>
-                                        {editing ? 'Mettre à jour la cible' : 'Enregistrer dans le YAML'}
-                                    </button>
-                                </form>
-                            </div>
-                        </section>
-                    )}
-
-                    {tab === 'patch' && (
-                        <section className="panel">
-                            <div className="panel-head">
-                                <div>
-                                    <h1>Patch Management &amp; Correctifs CVE</h1>
-                                    <p className="lead">
-                                        Distinguez les correctifs de sécurité des mises à jour standard. Aucun
-                                        redémarrage n&apos;est automatique : les machines marquées{' '}
-                                        <strong>Reboot Requis</strong> se redémarrent à la demande après confirmation.
-                                    </p>
-                                </div>
-                                <div className="btn-row">
-                                    <button type="button" disabled={busy} onClick={runCheck}>
-                                        Vérifier (Dry-Run)
-                                    </button>
-                                    <button
-                                        type="button"
-                                        className="emerald"
-                                        disabled={busy}
-                                        onClick={() => promptUpgrade(true)}
-                                    >
-                                        Patchs Sécurité uniquement…
-                                    </button>
-                                    <button
-                                        type="button"
-                                        className="warn"
-                                        disabled={busy}
-                                        onClick={() => promptUpgrade(false)}
-                                    >
-                                        Tout mettre à jour…
-                                    </button>
-                                    {rebootCount > 0 && (
+                                {enabledTargets.length === 0 ? (
+                                    <div className="empty-state">
+                                        <div className="empty-icon">
+                                            <IconShield />
+                                        </div>
+                                        <p className="empty-title">Aucune cible active</p>
+                                        <p className="empty-desc">
+                                            Activez ou ajoutez des hôtes dans l&apos;onglet Parc SSH pour gérer leurs
+                                            mises à jour.
+                                        </p>
+                                    </div>
+                                ) : filteredPatchRows.length === 0 ? (
+                                    <div className="empty-state">
+                                        <p className="empty-title">Aucun hôte ne correspond aux filtres</p>
                                         <button
                                             type="button"
-                                            className="danger-solid"
-                                            disabled={busy}
-                                            onClick={() =>
-                                                setConfirmDialog({
-                                                    kind: 'reboot',
-                                                    targetNames: checks
-                                                        .filter((c) => c.reboot_required)
-                                                        .map((c) => c.name),
-                                                })
-                                            }
+                                            className="btn btn-secondary btn-sm"
+                                            onClick={() => {
+                                                setPatchKindFilter('all');
+                                                setPatchTagFilter('');
+                                                setPatchStateFilter('all');
+                                                setPatchHostSearch('');
+                                            }}
                                         >
-                                            Redémarrer requis ({rebootCount})…
+                                            Afficher les {enabledTargets.length} cibles
                                         </button>
-                                    )}
-                                </div>
-                            </div>
-
-                            <TargetPicker
-                                targets={targets}
-                                selected={patchSel}
-                                onChange={setPatchSel}
-                                disabled={busy}
-                            />
-
-                            {checks.length > 0 && (
-                                <div className="kpi-grid">
-                                    <div className="kpi-card">
-                                        <span className="kpi-label">Paquets totaux</span>
-                                        <span className="kpi-value">{totalUpdatesCount}</span>
-                                        <span className="kpi-sub">Sur {checks.length} cible(s)</span>
                                     </div>
-                                    <div className={securityUpdatesCount > 0 ? 'kpi-card danger' : 'kpi-card emerald'}>
-                                        <span className="kpi-label">Correctifs Sécurité</span>
-                                        <span className="kpi-value">{securityUpdatesCount}</span>
-                                        <span className="kpi-sub">Sources `-security` / advisories</span>
-                                    </div>
-                                    <div className={rebootCount > 0 ? 'kpi-card amber' : 'kpi-card emerald'}>
-                                        <span className="kpi-label">Redémarrage requis</span>
-                                        <span className="kpi-value">{rebootCount}</span>
-                                        <span className="kpi-sub">Hôte(s) post-patching</span>
-                                    </div>
-                                    <div className={patchErrorCount > 0 ? 'kpi-card danger' : 'kpi-card emerald'}>
-                                        <span className="kpi-label">Erreurs SSH / PM</span>
-                                        <span className="kpi-value">{patchErrorCount}</span>
-                                        <span className="kpi-sub">Flux filtrés &amp; journalisés</span>
-                                    </div>
-                                </div>
-                            )}
-
-                            <div className="patch-split">
-                                <div className="table-card">
-                                    <div className="table-card-head">
-                                        <h2>État par hôte</h2>
-                                        <span className="muted" style={{fontSize: '0.8rem'}}>
-                                            Cliquez une ligne pour voir sa console SSH
-                                        </span>
-                                    </div>
-                                    <div className="table-wrap">
-                                        <table>
+                                ) : (
+                                    <div className="table-scroll bounded">
+                                        <table className="data-table">
                                             <thead>
                                                 <tr>
-                                                    <th>Cible</th>
+                                                    <th className="col-check">
+                                                        <IndeterminateCheckbox
+                                                            checked={patchAllVisibleSelected}
+                                                            indeterminate={patchSomeVisibleSelected}
+                                                            disabled={busy}
+                                                            title="Cocher ou décocher les lignes affichées"
+                                                            onChange={toggleAllVisiblePatch}
+                                                        />
+                                                    </th>
+                                                    <th>Hôte</th>
                                                     <th>Système</th>
-                                                    <th>Updates</th>
+                                                    <th>Mises à jour</th>
                                                     <th>Reboot</th>
-                                                    <th>Statut</th>
+                                                    <th>État</th>
                                                 </tr>
                                             </thead>
                                             <tbody>
-                                                {checks.length === 0 ? (
-                                                    <tr>
-                                                        <td colSpan={5} className="empty-cell">
-                                                            Lancez une vérification Dry-Run pour inspecter vos hôtes.
-                                                        </td>
-                                                    </tr>
-                                                ) : (
-                                                    checks.map((c) => {
-                                                        const count = c.updates?.length ?? 0;
-                                                        const secCount = (c.updates ?? []).filter(
-                                                            (u) => u.severity === 'security',
-                                                        ).length;
-                                                        return (
-                                                            <tr
-                                                                key={c.name}
-                                                                className={
-                                                                    selectedPatchTarget === c.name
-                                                                        ? 'row-selected'
-                                                                        : 'row-clickable'
-                                                                }
-                                                                onClick={() => setSelectedPatchTarget(c.name)}
+                                                {filteredPatchRows.map(({target, check, updCount, secCount}, idx) => {
+                                                    const isChecked = patchSelSet.has(target.name);
+                                                    const isFocused = selectedPatchTarget === target.name;
+                                                    const isRunning = runningPatchSet.has(target.name);
+
+                                                    return (
+                                                        <tr
+                                                            key={target.name}
+                                                            className={
+                                                                isFocused ? 'clickable selected' : 'clickable'
+                                                            }
+                                                            onClick={() => setSelectedPatchTarget(target.name)}
+                                                        >
+                                                            <td
+                                                                className="col-check"
+                                                                onClick={(ev) => ev.stopPropagation()}
                                                             >
-                                                                <td>
-                                                                    <div className="host-cell">
-                                                                        <span>{c.name}</span>
-                                                                        <span
-                                                                            className={
-                                                                                c.kind === 'lxc'
-                                                                                    ? 'badge badge-lxc'
-                                                                                    : 'badge badge-vm'
-                                                                            }
-                                                                        >
-                                                                            {c.kind}
+                                                                <input
+                                                                    type="checkbox"
+                                                                    checked={isChecked}
+                                                                    disabled={busy}
+                                                                    title="Maj + Clic pour sélectionner une plage"
+                                                                    onClick={(ev) =>
+                                                                        handlePatchRowCheck(idx, target.name, ev)
+                                                                    }
+                                                                    onChange={() => {}}
+                                                                />
+                                                            </td>
+                                                            <td>
+                                                                <div className="host-primary">
+                                                                    <span className="host-name">{target.name}</span>
+                                                                    <span className="pill pill-upper">
+                                                                        {target.kind}
+                                                                    </span>
+                                                                </div>
+                                                                <div
+                                                                    className="mono faint"
+                                                                    style={{fontSize: '11px', marginTop: '1px'}}
+                                                                >
+                                                                    {target.host}
+                                                                    {(target.tags?.length ?? 0) > 0 &&
+                                                                        ` · ${(target.tags ?? [])
+                                                                            .slice(0, 2)
+                                                                            .map((tg) => `#${tg}`)
+                                                                            .join(' ')}`}
+                                                                </div>
+                                                            </td>
+                                                            <td className="muted">{check?.os || '—'}</td>
+                                                            <td>
+                                                                {!check || check.error ? (
+                                                                    <span className="faint">—</span>
+                                                                ) : updCount === 0 ? (
+                                                                    <span className="pill pill-ok">À jour</span>
+                                                                ) : (
+                                                                    <div style={{display: 'flex', gap: '5px'}}>
+                                                                        <span className="pill">
+                                                                            {updCount} paquet{updCount > 1 ? 's' : ''}
                                                                         </span>
-                                                                    </div>
-                                                                </td>
-                                                                <td>{c.os || '—'}</td>
-                                                                <td>
-                                                                    {c.error ? (
-                                                                        <span className="muted">—</span>
-                                                                    ) : count === 0 ? (
-                                                                        <span className="badge badge-ok">À jour</span>
-                                                                    ) : (
-                                                                        <div className="tag-list" style={{marginTop: 0}}>
-                                                                            <span className="badge badge-cyan">
-                                                                                {count} total
+                                                                        {secCount > 0 && (
+                                                                            <span className="pill pill-danger">
+                                                                                {secCount} sécu
                                                                             </span>
-                                                                            {secCount > 0 && (
-                                                                                <span className="badge badge-err">
-                                                                                    {secCount} sécu
-                                                                                </span>
-                                                                            )}
-                                                                        </div>
-                                                                    )}
-                                                                </td>
-                                                                <td>
-                                                                    {c.reboot_required ? (
-                                                                        <div className="tag-list" style={{marginTop: 0}}>
-                                                                            <span className="badge badge-warn">Requis</span>
+                                                                        )}
+                                                                    </div>
+                                                                )}
+                                                            </td>
+                                                            <td>
+                                                                {check?.reboot_required ? (
+                                                                    <div
+                                                                        style={{
+                                                                            display: 'inline-flex',
+                                                                            alignItems: 'center',
+                                                                            gap: '6px',
+                                                                        }}
+                                                                    >
+                                                                        <span className="pill pill-warn">Requis</span>
+                                                                        <button
+                                                                            type="button"
+                                                                            className="btn btn-danger-ghost btn-sm"
+                                                                            disabled={busy}
+                                                                            onClick={(ev) => {
+                                                                                ev.stopPropagation();
+                                                                                setConfirmDialog({
+                                                                                    kind: 'reboot',
+                                                                                    targetNames: [target.name],
+                                                                                });
+                                                                            }}
+                                                                        >
+                                                                            Reboot
+                                                                        </button>
+                                                                    </div>
+                                                                ) : (
+                                                                    <span className="faint" style={{fontSize: '12px'}}>
+                                                                        {check ? 'Non' : '—'}
+                                                                    </span>
+                                                                )}
+                                                            </td>
+                                                            <td>
+                                                                {isRunning ? (
+                                                                    <span className="pill pill-accent">
+                                                                        <span
+                                                                            className="spinner"
+                                                                            style={{width: '10px', height: '10px'}}
+                                                                        />
+                                                                        <span>En cours</span>
+                                                                    </span>
+                                                                ) : !check ? (
+                                                                    <span className="faint" style={{fontSize: '12px'}}>
+                                                                        Non vérifié
+                                                                    </span>
+                                                                ) : check.error ? (
+                                                                    <div>
+                                                                        <div className="err-text">{check.error}</div>
+                                                                        {isHostKeyError(check.error) && (
                                                                             <button
                                                                                 type="button"
-                                                                                className="danger"
-                                                                                disabled={busy}
+                                                                                className="btn btn-secondary btn-sm"
+                                                                                style={{marginTop: '5px'}}
                                                                                 onClick={(ev) => {
                                                                                     ev.stopPropagation();
-                                                                                    setConfirmDialog({
-                                                                                        kind: 'reboot',
-                                                                                        targetNames: [c.name],
-                                                                                    });
+                                                                                    openHostKeyModal(target.name);
                                                                                 }}
                                                                             >
-                                                                                Redémarrer…
+                                                                                <IconKey />
+                                                                                <span>Approuver la clé SSH</span>
                                                                             </button>
-                                                                        </div>
-                                                                    ) : (
-                                                                        <span className="badge badge-neutral">Non</span>
-                                                                    )}
-                                                                </td>
-                                                                <td>
-                                                                    {c.error ? (
-                                                                        <div>
-                                                                            <div className="err">{c.error}</div>
-                                                                            {isHostKeyError(c.error) && (
-                                                                                <button
-                                                                                    type="button"
-                                                                                    className="ghost"
-                                                                                    style={{marginTop: '0.3rem'}}
-                                                                                    onClick={(ev) => {
-                                                                                        ev.stopPropagation();
-                                                                                        openHostKeyModal(c.name);
-                                                                                    }}
-                                                                                >
-                                                                                    Vérifier l&apos;empreinte SSH…
-                                                                                </button>
-                                                                            )}
-                                                                        </div>
-                                                                    ) : (
-                                                                        <span className="badge badge-ok">OK</span>
-                                                                    )}
-                                                                </td>
-                                                            </tr>
-                                                        );
-                                                    })
-                                                )}
+                                                                        )}
+                                                                    </div>
+                                                                ) : (
+                                                                    <span className="pill pill-ok">OK</span>
+                                                                )}
+                                                            </td>
+                                                        </tr>
+                                                    );
+                                                })}
                                             </tbody>
                                         </table>
                                     </div>
-                                </div>
-
-                                <aside className="console-panel" aria-label="Console SSH en direct">
-                                    <div className="console-head">
-                                        <div className="console-title">
-                                            <span className="term-dots" aria-hidden="true">
-                                                <span />
-                                                <span />
-                                                <span />
-                                            </span>
-                                            <span>Console SSH</span>
-                                            <code>{selectedPatchTarget || 'aucune cible'}</code>
-                                        </div>
-                                        <div className="console-actions">
-                                            <button
-                                                type="button"
-                                                className="term-btn"
-                                                disabled={!activeConsoleText}
-                                                onClick={copyConsole}
-                                            >
-                                                Copier
-                                            </button>
-                                            <button
-                                                type="button"
-                                                className="term-btn"
-                                                disabled={!activeConsoleText || busy}
-                                                onClick={clearConsole}
-                                            >
-                                                Vider
-                                            </button>
-                                        </div>
-                                    </div>
-                                    <pre className="console" ref={consoleRef}>
-                                        {selectedPatchTarget ? (
-                                            activeConsoleText ? (
-                                                activeConsoleText.split('\n').map((line, idx) => (
-                                                    <div key={idx} className={consoleLineClass(line)}>
-                                                        {line}
-                                                    </div>
-                                                ))
-                                            ) : (
-                                                <span className="muted">
-                                                    {busy
-                                                        ? 'Connexion SSH et attente du flux distant…'
-                                                        : 'Aucune sortie enregistrée pour cette cible.'}
-                                                </span>
-                                            )
-                                        ) : (
-                                            <span className="muted">
-                                                Sélectionnez une cible dans le tableau pour afficher sa console.
-                                            </span>
-                                        )}
-                                    </pre>
-                                </aside>
+                                )}
                             </div>
 
-                            {totalUpdatesCount > 0 && (
-                                <div className="table-card">
-                                    <div className="table-card-head">
-                                        <div className="filter-group">
-                                            <h2>Détail des paquets ({flatUpdates.length})</h2>
+                            <aside className="terminal-card" aria-label="Console SSH en direct">
+                                <div className="terminal-head">
+                                    <div className="terminal-title">
+                                        <IconTerminal />
+                                        <span>Console SSH</span>
+                                        {selectedPatchTarget && (
+                                            <span className="terminal-target">{selectedPatchTarget}</span>
+                                        )}
+                                    </div>
+                                    <div className="terminal-actions">
+                                        <button
+                                            type="button"
+                                            className="term-action-btn"
+                                            disabled={!activeConsoleText}
+                                            onClick={copyConsole}
+                                        >
+                                            <IconCopy />
+                                            <span>Copier</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="term-action-btn"
+                                            disabled={!activeConsoleText || busy}
+                                            onClick={clearConsole}
+                                        >
+                                            <span>Vider</span>
+                                        </button>
+                                    </div>
+                                </div>
+                                <pre className="terminal-body" ref={consoleRef}>
+                                    {selectedPatchTarget ? (
+                                        activeConsoleText ? (
+                                            activeConsoleText.split('\n').map((line, idx) => (
+                                                <div key={idx} className={consoleLineClass(line)}>
+                                                    {line}
+                                                </div>
+                                            ))
+                                        ) : (
+                                            <span style={{color: '#64748b'}}>
+                                                {runningPatchSet.has(selectedPatchTarget)
+                                                    ? 'Connexion SSH en cours…'
+                                                    : 'Cliquez sur une ligne du tableau puis lancez une opération pour suivre sa sortie SSH.'}
+                                            </span>
+                                        )
+                                    ) : (
+                                        <span style={{color: '#64748b'}}>
+                                            Sélectionnez un hôte pour afficher sa sortie console.
+                                        </span>
+                                    )}
+                                </pre>
+                            </aside>
+                        </div>
+
+                        {totalUpdatesCount > 0 && (
+                            <div className="surface-card">
+                                <div className="card-toolbar">
+                                    <div className="toolbar-group" style={{gap: '12px'}}>
+                                        <h2 className="card-title">Paquets détectés ({flatUpdates.length})</h2>
+                                        <div className="segmented">
                                             <button
                                                 type="button"
-                                                className={!pkgOnlySecurity ? 'ghost active' : 'ghost'}
+                                                className={!pkgOnlySecurity ? 'seg-btn active' : 'seg-btn'}
                                                 onClick={() => setPkgOnlySecurity(false)}
                                             >
                                                 Tous
                                             </button>
                                             <button
                                                 type="button"
-                                                className={pkgOnlySecurity ? 'ghost active' : 'ghost'}
+                                                className={pkgOnlySecurity ? 'seg-btn active' : 'seg-btn'}
                                                 onClick={() => setPkgOnlySecurity(true)}
                                             >
                                                 Sécurité ({securityUpdatesCount})
                                             </button>
                                         </div>
+                                        {selectedPatchTarget && (
+                                            <label className="checkbox-label" style={{fontSize: '12px'}}>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={pkgOnlyFocusedHost}
+                                                    onChange={(e) => setPkgOnlyFocusedHost(e.target.checked)}
+                                                />
+                                                <span>Uniquement {selectedPatchTarget}</span>
+                                            </label>
+                                        )}
+                                    </div>
+
+                                    <div className="search-box">
+                                        <IconSearch />
                                         <input
                                             className="search-input"
                                             type="search"
@@ -1811,83 +2121,386 @@ function App() {
                                             onChange={(e) => setPkgSearch(e.target.value)}
                                         />
                                     </div>
-                                    <div className="table-wrap">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th>Cible</th>
-                                                    <th>Paquet</th>
-                                                    <th>Sévérité</th>
-                                                    <th>Installée</th>
-                                                    <th>Disponible</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {flatUpdates.map((u) => (
-                                                    <tr key={`${u.host}-${u.package}`}>
-                                                        <td>
-                                                            <strong>{u.host}</strong>
-                                                        </td>
-                                                        <td className="mono">{u.package}</td>
-                                                        <td>
-                                                            {u.severity === 'security' ? (
-                                                                <span className="badge badge-err">Sécurité</span>
-                                                            ) : (
-                                                                <span className="badge badge-neutral">Standard</span>
-                                                            )}
-                                                        </td>
-                                                        <td className="mono muted">{u.current_version || '—'}</td>
-                                                        <td>
-                                                            <span className="badge badge-cyan mono">
-                                                                {u.available_version}
-                                                            </span>
-                                                        </td>
-                                                    </tr>
-                                                ))}
-                                            </tbody>
-                                        </table>
-                                    </div>
                                 </div>
-                            )}
-                        </section>
-                    )}
 
-                    {tab === 'inventory' && (
-                        <section className="panel">
-                            <div className="panel-head">
-                                <div>
-                                    <h1>Inventaire Technologique Multi-Stack</h1>
-                                    <p className="lead">
-                                        Scan SSH groupé ultra-rapide (2 requêtes par hôte) : Angular, React, Vue,
-                                        Next.js, Nuxt, NestJS, Flask, Django, FastAPI, Blazor/.NET, Laravel, Symfony,
-                                        Go et Docker / Compose.
-                                    </p>
+                                <div className="table-scroll bounded-sm">
+                                    <table className="data-table">
+                                        <thead>
+                                            <tr>
+                                                <th>Hôte</th>
+                                                <th>Paquet</th>
+                                                <th>Catégorie</th>
+                                                <th>Version actuelle</th>
+                                                <th>Version disponible</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {flatUpdates.map((u) => (
+                                                <tr key={`${u.host}-${u.package}`}>
+                                                    <td className="host-name">{u.host}</td>
+                                                    <td className="mono">{u.package}</td>
+                                                    <td>
+                                                        {u.severity === 'security' ? (
+                                                            <span className="pill pill-danger">Sécurité</span>
+                                                        ) : (
+                                                            <span className="pill">Standard</span>
+                                                        )}
+                                                    </td>
+                                                    <td className="mono muted">{u.current_version || '—'}</td>
+                                                    <td>
+                                                        <span className="pill pill-accent mono">
+                                                            {u.available_version}
+                                                        </span>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
                                 </div>
-                                <button type="button" disabled={busy} onClick={runInventory}>
-                                    Lancer le scan techno
+                            </div>
+                        )}
+                    </div>
+                )}
+
+                {tab === 'inventory' && (
+                    <div className="view-stack">
+                        <header className="page-header">
+                            <div className="page-title-group">
+                                <h1 className="page-title">Inventaire Technologique</h1>
+                                <p className="page-subtitle">
+                                    Filtrez et cochez les machines à auditer, puis consultez les stacks par hôte ou par composant
+                                </p>
+                            </div>
+                            <div className="header-actions">
+                                <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    disabled={busy || invSel.length === 0}
+                                    onClick={runInventory}
+                                >
+                                    <IconLayers />
+                                    <span>Lancer le scan ({invSel.length})</span>
                                 </button>
                             </div>
+                        </header>
 
-                            <TargetPicker
-                                targets={targets}
-                                selected={invSel}
-                                onChange={setInvSel}
-                                disabled={busy}
-                            />
+                        <div className="surface-card">
+                            <div className="card-toolbar">
+                                <div className="toolbar-group">
+                                    <div className="segmented" role="tablist" aria-label="Mode d'affichage">
+                                        <button
+                                            type="button"
+                                            className={invViewMode === 'hosts' ? 'seg-btn active' : 'seg-btn'}
+                                            onClick={() => setInvViewMode('hosts')}
+                                        >
+                                            Par hôte ({filteredInvHostRows.length})
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className={invViewMode === 'components' ? 'seg-btn active' : 'seg-btn'}
+                                            onClick={() => setInvViewMode('components')}
+                                        >
+                                            Composants ({totalTechsCount})
+                                        </button>
+                                    </div>
 
-                            <div className="table-card">
-                                <div className="table-card-head">
-                                    <h2>Composants détectés ({totalTechsCount})</h2>
+                                    <div className="segmented" role="tablist" aria-label="Type de machine">
+                                        {(
+                                            [
+                                                ['all', 'Tous'],
+                                                ['vm', 'VM'],
+                                                ['lxc', 'LXC'],
+                                            ] as const
+                                        ).map(([key, label]) => (
+                                            <button
+                                                key={key}
+                                                type="button"
+                                                className={invKindFilter === key ? 'seg-btn active' : 'seg-btn'}
+                                                onClick={() => setInvKindFilter(key)}
+                                            >
+                                                {label}
+                                            </button>
+                                        ))}
+                                    </div>
+
+                                    {enabledTagStats.length > 0 && (
+                                        <select
+                                            className="filter-select"
+                                            value={invTagFilter}
+                                            onChange={(e) => setInvTagFilter(e.target.value)}
+                                            aria-label="Filtrer par tag"
+                                        >
+                                            <option value="">Tous les tags</option>
+                                            {enabledTagStats.map(([tag, count]) => (
+                                                <option key={tag} value={tag}>
+                                                    #{tag} ({count})
+                                                </option>
+                                            ))}
+                                        </select>
+                                    )}
+
+                                    {invViewMode === 'hosts' && (
+                                        <select
+                                            className="filter-select"
+                                            value={invStateFilter}
+                                            onChange={(e) => setInvStateFilter(e.target.value as InvStateFilter)}
+                                            aria-label="Filtrer par état de scan"
+                                        >
+                                            <option value="all">Tous les états</option>
+                                            <option value="detected">Stacks détectées</option>
+                                            <option value="empty">Aucune stack</option>
+                                            <option value="error">En erreur</option>
+                                            <option value="unscanned">Non scannés</option>
+                                        </select>
+                                    )}
+                                </div>
+
+                                <div className="search-box">
+                                    <IconSearch />
                                     <input
                                         className="search-input"
                                         type="search"
-                                        placeholder="Filtrer par hôte, techno, version, chemin…"
+                                        placeholder="Filtrer hôte, stack, version, chemin…"
                                         value={invSearch}
                                         onChange={(e) => setInvSearch(e.target.value)}
                                     />
                                 </div>
-                                <div className="table-wrap">
-                                    <table>
+                            </div>
+
+                            {invViewMode === 'hosts' && enabledTargets.length > 0 && (
+                                <div className="selection-bar">
+                                    <div className="selection-bar-left">
+                                        <span>
+                                            <span className="selection-count">{invSel.length}</span> sur{' '}
+                                            {enabledTargets.length} cochée{invSel.length > 1 ? 's' : ''}
+                                        </span>
+                                        {invHasActiveFilter && (
+                                            <span className="faint">
+                                                · {filteredInvHostRows.length} affichée
+                                                {filteredInvHostRows.length > 1 ? 's' : ''}
+                                            </span>
+                                        )}
+                                        {invHasActiveFilter &&
+                                            filteredInvHostRows.length > 0 &&
+                                            (invHiddenSelectedCount > 0 || !invAllVisibleSelected) && (
+                                                <button
+                                                    type="button"
+                                                    className="link-btn"
+                                                    disabled={busy}
+                                                    onClick={() => setInvSel([...invVisibleNames])}
+                                                >
+                                                    Cibler uniquement ces {filteredInvHostRows.length} filtrées
+                                                </button>
+                                            )}
+                                    </div>
+
+                                    <div className="toolbar-group" style={{gap: '10px'}}>
+                                        {invHasActiveFilter && (
+                                            <button
+                                                type="button"
+                                                className="link-btn"
+                                                onClick={() => {
+                                                    setInvKindFilter('all');
+                                                    setInvTagFilter('');
+                                                    setInvStateFilter('all');
+                                                    setInvSearch('');
+                                                }}
+                                            >
+                                                Réinitialiser filtres
+                                            </button>
+                                        )}
+                                        {invSel.length > 0 ? (
+                                            <button
+                                                type="button"
+                                                className="link-btn"
+                                                disabled={busy}
+                                                onClick={() => setInvSel([])}
+                                            >
+                                                Tout décocher
+                                            </button>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                className="link-btn"
+                                                disabled={busy}
+                                                onClick={() => setInvSel(enabledTargets.map((t) => t.name))}
+                                            >
+                                                Tout cocher ({enabledTargets.length})
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+                            )}
+
+                            {invViewMode === 'hosts' ? (
+                                enabledTargets.length === 0 ? (
+                                    <div className="empty-state">
+                                        <div className="empty-icon">
+                                            <IconLayers />
+                                        </div>
+                                        <p className="empty-title">Aucune cible active</p>
+                                        <p className="empty-desc">
+                                            Ajoutez ou activez des machines dans Parc SSH pour lancer un inventaire.
+                                        </p>
+                                    </div>
+                                ) : filteredInvHostRows.length === 0 ? (
+                                    <div className="empty-state">
+                                        <p className="empty-title">Aucun hôte ne correspond aux filtres</p>
+                                        <button
+                                            type="button"
+                                            className="btn btn-secondary btn-sm"
+                                            onClick={() => {
+                                                setInvKindFilter('all');
+                                                setInvTagFilter('');
+                                                setInvStateFilter('all');
+                                                setInvSearch('');
+                                            }}
+                                        >
+                                            Réinitialiser les filtres
+                                        </button>
+                                    </div>
+                                ) : (
+                                    <div className="table-scroll bounded">
+                                        <table className="data-table">
+                                            <thead>
+                                                <tr>
+                                                    <th className="col-check">
+                                                        <IndeterminateCheckbox
+                                                            checked={invAllVisibleSelected}
+                                                            indeterminate={invSomeVisibleSelected}
+                                                            disabled={busy}
+                                                            title="Cocher ou décocher les lignes affichées"
+                                                            onChange={toggleAllVisibleInv}
+                                                        />
+                                                    </th>
+                                                    <th>Hôte</th>
+                                                    <th>Type</th>
+                                                    <th>Technologies détectées</th>
+                                                    <th>État</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {filteredInvHostRows.map(({target, inv, techs}, idx) => {
+                                                    const isChecked = invSelSet.has(target.name);
+                                                    const isRunning = runningInvSet.has(target.name);
+
+                                                    return (
+                                                        <tr
+                                                            key={target.name}
+                                                            className={techs.length > 0 ? 'clickable' : ''}
+                                                            onClick={() => {
+                                                                if (techs.length > 0) {
+                                                                    setInvSearch(target.name);
+                                                                    setInvViewMode('components');
+                                                                }
+                                                            }}
+                                                        >
+                                                            <td
+                                                                className="col-check"
+                                                                onClick={(ev) => ev.stopPropagation()}
+                                                            >
+                                                                <input
+                                                                    type="checkbox"
+                                                                    checked={isChecked}
+                                                                    disabled={busy}
+                                                                    title="Maj + Clic pour sélectionner une plage"
+                                                                    onClick={(ev) =>
+                                                                        handleInvRowCheck(idx, target.name, ev)
+                                                                    }
+                                                                    onChange={() => {}}
+                                                                />
+                                                            </td>
+                                                            <td>
+                                                                <div className="host-primary">
+                                                                    <span className="host-name">{target.name}</span>
+                                                                    {(target.tags ?? []).slice(0, 2).map((tag) => (
+                                                                        <span key={tag} className="tag-pill">
+                                                                            {tag}
+                                                                        </span>
+                                                                    ))}
+                                                                </div>
+                                                                <div
+                                                                    className="mono faint"
+                                                                    style={{fontSize: '11px', marginTop: '1px'}}
+                                                                >
+                                                                    {target.host}
+                                                                </div>
+                                                            </td>
+                                                            <td>
+                                                                <span className="pill pill-upper">{target.kind}</span>
+                                                            </td>
+                                                            <td>
+                                                                {!inv || inv.error ? (
+                                                                    <span className="faint">—</span>
+                                                                ) : techs.length === 0 ? (
+                                                                    <span className="faint" style={{fontSize: '12px'}}>
+                                                                        Aucune stack cible détectée
+                                                                    </span>
+                                                                ) : (
+                                                                    <div className="stack-pills">
+                                                                        {techs.slice(0, 4).map((t, i) => (
+                                                                            <span
+                                                                                key={`${t.name}-${i}`}
+                                                                                className="pill pill-accent"
+                                                                                title={t.path || t.source}
+                                                                            >
+                                                                                {t.name}{' '}
+                                                                                <span className="mono">{t.version}</span>
+                                                                            </span>
+                                                                        ))}
+                                                                        {techs.length > 4 && (
+                                                                            <span className="pill">
+                                                                                +{techs.length - 4}
+                                                                            </span>
+                                                                        )}
+                                                                    </div>
+                                                                )}
+                                                            </td>
+                                                            <td>
+                                                                {isRunning ? (
+                                                                    <span className="pill pill-accent">
+                                                                        <span
+                                                                            className="spinner"
+                                                                            style={{width: '10px', height: '10px'}}
+                                                                        />
+                                                                        <span>Scan…</span>
+                                                                    </span>
+                                                                ) : !inv ? (
+                                                                    <span className="faint" style={{fontSize: '12px'}}>
+                                                                        Non scanné
+                                                                    </span>
+                                                                ) : inv.error ? (
+                                                                    <span className="err-text">{inv.error}</span>
+                                                                ) : (
+                                                                    <span className="pill pill-ok">
+                                                                        {techs.length} stack{techs.length > 1 ? 's' : ''}
+                                                                    </span>
+                                                                )}
+                                                            </td>
+                                                        </tr>
+                                                    );
+                                                })}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                )
+                            ) : filteredInvComponents.length === 0 ? (
+                                <div className="empty-state">
+                                    <div className="empty-icon">
+                                        <IconLayers />
+                                    </div>
+                                    <p className="empty-title">
+                                        {invList.length === 0 ? 'Aucun scan effectué' : 'Aucun composant correspondant'}
+                                    </p>
+                                    <p className="empty-desc">
+                                        {invList.length === 0
+                                            ? 'Cochez vos hôtes dans la vue « Par hôte » puis cliquez sur Lancer le scan.'
+                                            : 'Ajustez votre recherche ou revenez à la vue Par hôte.'}
+                                    </p>
+                                </div>
+                            ) : (
+                                <div className="table-scroll bounded">
+                                    <table className="data-table">
                                         <thead>
                                             <tr>
                                                 <th>Hôte</th>
@@ -1895,721 +2508,331 @@ function App() {
                                                 <th>Technologie</th>
                                                 <th>Version</th>
                                                 <th>Source</th>
-                                                <th>Chemin</th>
+                                                <th>Emplacement</th>
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            {filteredInventory.length === 0 ? (
-                                                <tr>
-                                                    <td colSpan={6} className="empty-cell">
-                                                        {inventory.length === 0
-                                                            ? 'Lancez un scan pour inventorier les technologies déployées.'
-                                                            : 'Aucun résultat pour ce filtre.'}
+                                            {filteredInvComponents.map((c, i) => (
+                                                <tr key={`${c.host}-${c.name}-${c.path}-${i}`}>
+                                                    <td className="host-name">{c.host}</td>
+                                                    <td>
+                                                        <span className="pill pill-upper">{c.kind}</span>
                                                     </td>
+                                                    <td>
+                                                        <span className="pill pill-accent">{c.name}</span>
+                                                    </td>
+                                                    <td className="mono">{c.version}</td>
+                                                    <td>
+                                                        <span className="pill">{c.source}</span>
+                                                    </td>
+                                                    <td className="mono muted">{c.path || '—'}</td>
                                                 </tr>
-                                            ) : (
-                                                filteredInventory.flatMap((h) =>
-                                                    h.error
-                                                        ? [
-                                                              <tr key={`${h.name}-err`}>
-                                                                  <td>
-                                                                      <strong>{h.name}</strong>
-                                                                  </td>
-                                                                  <td>
-                                                                      <span
-                                                                          className={
-                                                                              h.kind === 'lxc'
-                                                                                  ? 'badge badge-lxc'
-                                                                                  : 'badge badge-vm'
-                                                                          }
-                                                                      >
-                                                                          {h.kind}
-                                                                      </span>
-                                                                  </td>
-                                                                  <td colSpan={4} className="err">
-                                                                      {h.error}
-                                                                  </td>
-                                                              </tr>,
-                                                          ]
-                                                        : h.techs.length === 0
-                                                          ? [
-                                                                <tr key={`${h.name}-empty`}>
-                                                                    <td>
-                                                                        <strong>{h.name}</strong>
-                                                                    </td>
-                                                                    <td>
-                                                                        <span
-                                                                            className={
-                                                                                h.kind === 'lxc'
-                                                                                    ? 'badge badge-lxc'
-                                                                                    : 'badge badge-vm'
-                                                                            }
-                                                                        >
-                                                                            {h.kind}
-                                                                        </span>
-                                                                    </td>
-                                                                    <td colSpan={4} className="muted">
-                                                                        Aucune technologie cible détectée
-                                                                    </td>
-                                                                </tr>,
-                                                            ]
-                                                          : h.techs.map((t, i) => (
-                                                                <tr key={`${h.name}-${t.name}-${t.path}-${i}`}>
-                                                                    <td>
-                                                                        <strong>{h.name}</strong>
-                                                                    </td>
-                                                                    <td>
-                                                                        <span
-                                                                            className={
-                                                                                h.kind === 'lxc'
-                                                                                    ? 'badge badge-lxc'
-                                                                                    : 'badge badge-vm'
-                                                                            }
-                                                                        >
-                                                                            {h.kind}
-                                                                        </span>
-                                                                    </td>
-                                                                    <td>
-                                                                        <span className={techBadgeClass(t.name)}>
-                                                                            {t.name}
-                                                                        </span>
-                                                                    </td>
-                                                                    <td className="mono">{t.version}</td>
-                                                                    <td>
-                                                                        <span className="badge badge-neutral">
-                                                                            {t.source}
-                                                                        </span>
-                                                                    </td>
-                                                                    <td className="mono muted">{t.path || '—'}</td>
-                                                                </tr>
-                                                            )),
-                                                )
-                                            )}
+                                            ))}
                                         </tbody>
                                     </table>
                                 </div>
-                            </div>
-                        </section>
-                    )}
+                            )}
+                        </div>
+                    </div>
+                )}
 
-                    {tab === 'export' && (
-                        <section className="panel">
-                            <div className="panel-head">
-                                <div>
-                                    <h1>Export Excel &amp; Journal d&apos;Audit</h1>
-                                    <p className="lead">
-                                        Générez un classeur `.xlsx` multi-feuilles (Hosts, Technologies, Updates avec
-                                        sévérité) protégé contre l&apos;injection de formules et restreint en `0600`.
-                                    </p>
-                                </div>
+                {tab === 'export' && (
+                    <div className="view-stack">
+                        <header className="page-header">
+                            <div className="page-title-group">
+                                <h1 className="page-title">Rapports &amp; Audit</h1>
+                                <p className="page-subtitle">
+                                    Export Excel multi-feuilles et traçabilité locale des opérations SSH
+                                </p>
                             </div>
+                            <div className="header-actions">
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    disabled={busy}
+                                    onClick={() => runExport(true)}
+                                >
+                                    <span>Enregistrer sous…</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    disabled={busy}
+                                    onClick={() => runExport(false)}
+                                >
+                                    <IconDownload />
+                                    <span>Exporter (.xlsx)</span>
+                                </button>
+                            </div>
+                        </header>
 
-                            <div className="export-card">
-                                <div style={{display: 'flex', flexDirection: 'column', gap: '0.4rem'}}>
-                                    <label className="check-row">
-                                        <input
-                                            type="checkbox"
-                                            checked={exportWithCheck}
-                                            disabled={busy}
-                                            onChange={(e) => setExportWithCheck(e.target.checked)}
-                                        />
-                                        Inclure la feuille Updates (utilise le dernier check ou en exécute un nouveau)
-                                    </label>
-                                    {defaultExportsDir && (
-                                        <div className="muted" style={{fontSize: '0.8rem'}}>
-                                            Dossier par défaut : <code className="mono">{defaultExportsDir}</code>{' '}
-                                            <button
-                                                type="button"
-                                                className="ghost"
-                                                style={{marginLeft: '0.35rem'}}
-                                                onClick={() => handleOpenExport(defaultExportsDir)}
-                                            >
-                                                Ouvrir ce dossier
-                                            </button>
-                                        </div>
-                                    )}
-                                </div>
-                                <div className="btn-row">
+                        <div className="export-strip">
+                            <div className="export-options">
+                                <label className="checkbox-label">
+                                    <input
+                                        type="checkbox"
+                                        checked={exportWithCheck}
+                                        disabled={busy}
+                                        onChange={(e) => setExportWithCheck(e.target.checked)}
+                                    />
+                                    <span>Inclure la feuille des mises à jour disponibles (Updates)</span>
+                                </label>
+                                {defaultExportsDir && (
+                                    <span className="muted" style={{fontSize: '12px'}}>
+                                        Dossier d&apos;export : <code className="mono">{defaultExportsDir}</code>
+                                    </span>
+                                )}
+                            </div>
+                            {defaultExportsDir && (
+                                <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    onClick={() => handleOpenExport(defaultExportsDir)}
+                                >
+                                    <IconFolder />
+                                    <span>Ouvrir le dossier</span>
+                                </button>
+                            )}
+                        </div>
+
+                        {exportPath && (
+                            <div className="export-saved-bar">
+                                <span>
+                                    Dernier classeur généré : <strong className="mono">{exportPath}</strong>
+                                </span>
+                                <div className="header-actions">
                                     <button
                                         type="button"
-                                        className="secondary"
-                                        disabled={busy}
-                                        onClick={() => runExport(true)}
+                                        className="btn btn-secondary btn-sm"
+                                        onClick={() => handleOpenExport(exportPath)}
                                     >
-                                        Enregistrer sous…
+                                        Ouvrir le fichier
                                     </button>
-                                    <button type="button" disabled={busy} onClick={() => runExport(false)}>
-                                        Export rapide (.xlsx)
+                                    <button
+                                        type="button"
+                                        className="btn btn-secondary btn-sm"
+                                        onClick={() => handleOpenExport(parentDir(exportPath))}
+                                    >
+                                        Afficher le dossier
                                     </button>
                                 </div>
                             </div>
+                        )}
 
-                            {exportPath ? (
-                                <div className="export-result">
-                                    <div>
-                                        <strong>Dernier export : </strong>
-                                        <code className="mono">{exportPath}</code>
-                                    </div>
-                                    <div className="btn-row">
-                                        <button
-                                            type="button"
-                                            className="secondary sm"
-                                            onClick={() => handleOpenExport(exportPath)}
-                                        >
-                                            Ouvrir le fichier
-                                        </button>
-                                        <button
-                                            type="button"
-                                            className="secondary sm"
-                                            onClick={() => handleOpenExport(parentDir(exportPath))}
-                                        >
-                                            Ouvrir le dossier
-                                        </button>
-                                    </div>
-                                </div>
-                            ) : null}
-
-                            <div className="table-card">
-                                <div className="table-card-head">
-                                    <h2>Journal d&apos;audit local ({filteredAudit.length})</h2>
-                                    <div className="filter-group">
+                        <div className="surface-card">
+                            <div className="card-toolbar">
+                                <h2 className="card-title">Journal d&apos;audit ({filteredAudit.length})</h2>
+                                <div className="toolbar-group">
+                                    <div className="segmented">
                                         {(
                                             [
                                                 ['all', 'Tous'],
                                                 ['failures', 'Échecs'],
-                                                ['upgrade', 'Upgrades'],
-                                                ['config', 'Config / Clés / PVE'],
+                                                ['upgrade', 'Mises à jour'],
+                                                ['config', 'Configuration'],
                                             ] as const
                                         ).map(([key, label]) => (
                                             <button
                                                 key={key}
                                                 type="button"
-                                                className={auditFilter === key ? 'ghost active' : 'ghost'}
+                                                className={auditFilter === key ? 'seg-btn active' : 'seg-btn'}
                                                 onClick={() => setAuditFilter(key)}
                                             >
                                                 {label}
                                             </button>
                                         ))}
-                                        <button
-                                            type="button"
-                                            className="ghost"
-                                            disabled={busy}
-                                            onClick={() => refresh().catch((e) => notify(String(e), 'error'))}
-                                        >
-                                            Actualiser
-                                        </button>
                                     </div>
+                                    <button
+                                        type="button"
+                                        className="btn btn-ghost btn-icon"
+                                        disabled={busy}
+                                        title="Actualiser le journal"
+                                        onClick={() => refresh().catch((e) => notify(String(e), 'error'))}
+                                    >
+                                        <IconRefresh />
+                                    </button>
                                 </div>
-                                <div className="table-wrap">
-                                    <table>
+                            </div>
+
+                            {filteredAudit.length === 0 ? (
+                                <div className="empty-state">
+                                    <div className="empty-icon">
+                                        <IconFileText />
+                                    </div>
+                                    <p className="empty-title">Aucun événement d&apos;audit</p>
+                                    <p className="empty-desc">
+                                        Les opérations exécutées depuis cette station apparaîtront automatiquement ici.
+                                    </p>
+                                </div>
+                            ) : (
+                                <div className="table-scroll bounded">
+                                    <table className="data-table">
                                         <thead>
                                             <tr>
-                                                <th>Horodatage</th>
+                                                <th>Date &amp; heure</th>
                                                 <th>Opérateur</th>
                                                 <th>Action</th>
                                                 <th>Cible</th>
-                                                <th>Résultat</th>
+                                                <th>Statut</th>
                                                 <th>Détail</th>
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            {filteredAudit.length === 0 ? (
-                                                <tr>
-                                                    <td colSpan={6} className="empty-cell">
-                                                        Aucun événement d&apos;audit correspondant.
+                                            {filteredAudit.map((e, i) => (
+                                                <tr key={`${e.time}-${i}`}>
+                                                    <td className="mono muted" title={e.time}>
+                                                        {formatAuditTime(e.time)}
                                                     </td>
-                                                </tr>
-                                            ) : (
-                                                filteredAudit.map((e, i) => (
-                                                    <tr key={`${e.time}-${i}`}>
-                                                        <td className="mono" title={e.time}>
-                                                            {formatAuditTime(e.time)}
-                                                        </td>
-                                                        <td>{e.user}</td>
-                                                        <td>
-                                                            <span
-                                                                className={
-                                                                    e.action.startsWith('upgrade')
-                                                                        ? 'badge badge-warn'
-                                                                        : 'badge badge-neutral'
-                                                                }
-                                                            >
-                                                                {e.action}
-                                                            </span>
-                                                        </td>
-                                                        <td>
-                                                            <strong>{e.target || '—'}</strong>
-                                                        </td>
-                                                        <td>
-                                                            {e.success ? (
-                                                                <span className="badge badge-ok">Succès</span>
-                                                            ) : (
-                                                                <span className="badge badge-err">Échec</span>
-                                                            )}
-                                                        </td>
-                                                        <td className={e.success ? 'muted mono' : 'err'}>
-                                                            {e.detail || '—'}
-                                                        </td>
-                                                    </tr>
-                                                ))
-                                            )}
-                                        </tbody>
-                                    </table>
-                                </div>
-                            </div>
-                        </section>
-                    )}
-                </main>
-            </div>
-
-            {/* Modale Confirmation Delete / Upgrade */}
-            {confirmDialog && (
-                <div className="modal-backdrop" role="dialog" aria-modal="true" onClick={() => setConfirmDialog(null)}>
-                    <div className="modal-card" onClick={(ev) => ev.stopPropagation()}>
-                        {confirmDialog.kind === 'delete' ? (
-                            <>
-                                <h3>Supprimer la cible « {confirmDialog.targetName} » ?</h3>
-                                <p className="modal-body">
-                                    Cette entrée sera immédiatement retirée du fichier YAML actif.
-                                </p>
-                                <div className="modal-actions">
-                                    <button type="button" className="secondary" onClick={() => setConfirmDialog(null)}>
-                                        Annuler
-                                    </button>
-                                    <button
-                                        type="button"
-                                        className="danger-solid"
-                                        onClick={() => executeDelete(confirmDialog.targetName)}
-                                    >
-                                        Supprimer définitivement
-                                    </button>
-                                </div>
-                            </>
-                        ) : confirmDialog.kind === 'reboot' ? (
-                            <>
-                                <h3>Redémarrer {confirmDialog.targetNames.length} machine(s) distante(s) ?</h3>
-                                <p className="modal-body">
-                                    PachinGo va envoyer un ordre de redémarrage système (`systemctl reboot` / `shutdown
-                                    -r now`) via SSH. Les services hébergés sur ces machines seront brièvement
-                                    interrompus :
-                                </p>
-                                <div className="modal-targets">
-                                    {confirmDialog.targetNames.map((n) => (
-                                        <span key={n} className="badge badge-warn mono">
-                                            {n}
-                                        </span>
-                                    ))}
-                                </div>
-                                <div className="modal-actions">
-                                    <button type="button" className="secondary" onClick={() => setConfirmDialog(null)}>
-                                        Annuler
-                                    </button>
-                                    <button
-                                        type="button"
-                                        className="danger-solid"
-                                        onClick={() => executeReboot(confirmDialog.targetNames)}
-                                    >
-                                        Confirmer le redémarrage
-                                    </button>
-                                </div>
-                            </>
-                        ) : (
-                            <>
-                                <h3>
-                                    {confirmDialog.securityOnly
-                                        ? `Appliquer les patchs de sécurité sur ${confirmDialog.targetNames.length} cible(s)`
-                                        : `Confirmer l'upgrade complet sur ${confirmDialog.targetNames.length} cible(s)`}
-                                </h3>
-                                <p className="modal-body">
-                                    {confirmDialog.securityOnly
-                                        ? 'Seuls les paquets qualifiés sécurité (-security / dnf --security) seront mis à jour via SSH :'
-                                        : 'Tous les paquets upgradables (apt / dnf / yum / apk) seront mis à jour via SSH :'}
-                                </p>
-                                <div className="modal-targets">
-                                    {confirmDialog.targetNames.map((n) => (
-                                        <span key={n} className="badge badge-cyan mono">
-                                            {n}
-                                        </span>
-                                    ))}
-                                </div>
-                                <div className="modal-actions">
-                                    <button type="button" className="secondary" onClick={() => setConfirmDialog(null)}>
-                                        Annuler
-                                    </button>
-                                    <button
-                                        type="button"
-                                        className={confirmDialog.securityOnly ? 'emerald' : 'warn'}
-                                        onClick={() =>
-                                            executeUpgrade(confirmDialog.targetNames, confirmDialog.securityOnly)
-                                        }
-                                    >
-                                        Confirmer et lancer
-                                    </button>
-                                </div>
-                            </>
-                        )}
-                    </div>
-                </div>
-            )}
-
-            {/* Modale TOFU Empreinte SSH known_hosts */}
-            {hostKeyDialog && (
-                <div className="modal-backdrop" role="dialog" aria-modal="true" onClick={() => setHostKeyDialog(null)}>
-                    <div className="modal-card" onClick={(ev) => ev.stopPropagation()}>
-                        <h3>Empreinte SSH — « {hostKeyDialog.targetName} »</h3>
-                        {hostKeyDialog.loading ? (
-                            <div className="status-content">
-                                <span className="spinner" />
-                                <span>Récupération de la clé publique du serveur (avant authentification)…</span>
-                            </div>
-                        ) : hostKeyDialog.error ? (
-                            <p className="err">{hostKeyDialog.error}</p>
-                        ) : hostKeyDialog.info ? (
-                            <>
-                                <div className="tag-list" style={{marginTop: 0}}>
-                                    <span className="badge badge-neutral mono">
-                                        {hostKeyDialog.info.host}:{hostKeyDialog.info.port}
-                                    </span>
-                                    <span className="badge badge-cyan mono">{hostKeyDialog.info.key_type}</span>
-                                    {hostKeyDialog.info.status === 'trusted' ? (
-                                        <span className="badge badge-ok">Déjà approuvée</span>
-                                    ) : hostKeyDialog.info.status === 'mismatch' ? (
-                                        <span className="badge badge-err">ALERTE : Clé modifiée (conflit)</span>
-                                    ) : (
-                                        <span className="badge badge-warn">Nouvelle clé (inconnue)</span>
-                                    )}
-                                </div>
-                                <div className="field">
-                                    <span>Empreinte cryptographique SHA-256 présentée</span>
-                                    <div className="fp-box">{hostKeyDialog.info.fingerprint}</div>
-                                </div>
-                                <p className="field-hint" style={{margin: 0}}>
-                                    Fichier : <code className="mono">{hostKeyDialog.info.known_hosts_path}</code>
-                                </p>
-                                {hostKeyDialog.info.status === 'mismatch' && (
-                                    <label className="check-row" style={{color: 'var(--danger-text)'}}>
-                                        <input
-                                            type="checkbox"
-                                            checked={hostKeyDialog.replaceMismatch}
-                                            onChange={(e) =>
-                                                setHostKeyDialog({
-                                                    ...hostKeyDialog,
-                                                    replaceMismatch: e.target.checked,
-                                                })
-                                            }
-                                        />
-                                        Je confirme que cette VM/LXC a été réinstallée — remplacer l&apos;ancienne clé
-                                    </label>
-                                )}
-                            </>
-                        ) : null}
-
-                        <div className="modal-actions">
-                            <button type="button" className="secondary" onClick={() => setHostKeyDialog(null)}>
-                                Fermer
-                            </button>
-                            {hostKeyDialog.info && hostKeyDialog.info.status !== 'trusted' && (
-                                <button
-                                    type="button"
-                                    className="emerald"
-                                    disabled={
-                                        hostKeyDialog.loading ||
-                                        (hostKeyDialog.info.status === 'mismatch' && !hostKeyDialog.replaceMismatch)
-                                    }
-                                    onClick={approveHostKey}
-                                >
-                                    Approuver dans known_hosts
-                                </button>
-                            )}
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            {/* Modale Paramètres globaux SSH & Bastion */}
-            {showSettingsModal && (
-                <div
-                    className="modal-backdrop"
-                    role="dialog"
-                    aria-modal="true"
-                    onClick={() => setShowSettingsModal(false)}
-                >
-                    <form className="modal-card wide" onClick={(ev) => ev.stopPropagation()} onSubmit={onSaveGlobalSettings}>
-                        <h3>Paramètres globaux SSH, Bastion &amp; Scan</h3>
-                        <div className="form-grid-2">
-                            <label className="field">
-                                Parallélisme SSH (1..128)
-                                <input
-                                    type="number"
-                                    min={1}
-                                    max={128}
-                                    value={globalSettings.concurrency}
-                                    onChange={(e) =>
-                                        setGlobalSettings({...globalSettings, concurrency: Number(e.target.value)})
-                                    }
-                                />
-                            </label>
-                            <label className="field">
-                                Utilisateur SSH par défaut
-                                <input
-                                    value={globalSettings.default_user}
-                                    onChange={(e) =>
-                                        setGlobalSettings({...globalSettings, default_user: e.target.value})
-                                    }
-                                />
-                            </label>
-                            <label className="field">
-                                Timeout connexion (ex. 10s)
-                                <input
-                                    value={globalSettings.connect_timeout}
-                                    onChange={(e) =>
-                                        setGlobalSettings({...globalSettings, connect_timeout: e.target.value})
-                                    }
-                                />
-                            </label>
-                            <label className="field">
-                                Timeout commande (ex. 5m)
-                                <input
-                                    value={globalSettings.command_timeout}
-                                    onChange={(e) =>
-                                        setGlobalSettings({...globalSettings, command_timeout: e.target.value})
-                                    }
-                                />
-                            </label>
-                            <label className="field">
-                                Fichier known_hosts
-                                <input
-                                    value={globalSettings.known_hosts}
-                                    onChange={(e) =>
-                                        setGlobalSettings({...globalSettings, known_hosts: e.target.value})
-                                    }
-                                />
-                            </label>
-                            <label className="field">
-                                Clé privée par défaut
-                                <input
-                                    value={globalSettings.default_private_key}
-                                    onChange={(e) =>
-                                        setGlobalSettings({...globalSettings, default_private_key: e.target.value})
-                                    }
-                                />
-                            </label>
-                        </div>
-
-                        <div className="secret-box">
-                            <strong style={{fontSize: '0.84rem'}}>Bastion / ProxyJump global (optionnel)</strong>
-                            <div className="form-grid-2">
-                                <label className="field">
-                                    Hôte Bastion (`[user@]host[:port]`)
-                                    <input
-                                        placeholder="ops@bastion.lan:22"
-                                        value={globalSettings.jump_host}
-                                        onChange={(e) =>
-                                            setGlobalSettings({...globalSettings, jump_host: e.target.value})
-                                        }
-                                    />
-                                </label>
-                                <label className="field">
-                                    Clé privée Bastion
-                                    <input
-                                        placeholder="Défaut : clé privée globale"
-                                        value={globalSettings.jump_private_key}
-                                        onChange={(e) =>
-                                            setGlobalSettings({...globalSettings, jump_private_key: e.target.value})
-                                        }
-                                    />
-                                </label>
-                            </div>
-                        </div>
-
-                        <label className="field">
-                            Racines de scan d&apos;inventaire (`scan_roots`, séparées par des virgules)
-                            <input
-                                value={scanRootsText}
-                                onChange={(e) => setScanRootsText(e.target.value)}
-                                placeholder="/var/www, /opt, /srv, /app, $HOME"
-                            />
-                        </label>
-
-                        <div className="modal-actions">
-                            <button type="button" className="secondary" onClick={() => setShowSettingsModal(false)}>
-                                Annuler
-                            </button>
-                            <button type="submit" disabled={busy}>
-                                Enregistrer dans le YAML
-                            </button>
-                        </div>
-                    </form>
-                </div>
-            )}
-
-            {/* Modale Découverte automatique Proxmox VE */}
-            {showProxmoxModal && (
-                <div
-                    className="modal-backdrop"
-                    role="dialog"
-                    aria-modal="true"
-                    onClick={() => setShowProxmoxModal(false)}
-                >
-                    <div className="modal-card wide" onClick={(ev) => ev.stopPropagation()}>
-                        <h3>Découverte automatique Proxmox VE (VM &amp; LXC)</h3>
-                        <p className="modal-body">
-                            Utilise un <strong>API Token lecture seule</strong> (`PVEAuditor`). Le secret API n&apos;est
-                            jamais enregistré sur disque.
-                        </p>
-
-                        <form className="secret-box" onSubmit={runProxmoxDiscover}>
-                            <div className="form-grid-2">
-                                <label className="field">
-                                    URL HTTPS Proxmox
-                                    <input
-                                        required
-                                        placeholder="https://pve.lan:8006"
-                                        value={pveReq.base_url}
-                                        onChange={(e) => setPveReq({...pveReq, base_url: e.target.value})}
-                                    />
-                                </label>
-                                <label className="field">
-                                    API Token ID (`user@realm!token`)
-                                    <input
-                                        required
-                                        placeholder="audit@pve!pachingo"
-                                        value={pveReq.token_id}
-                                        onChange={(e) => setPveReq({...pveReq, token_id: e.target.value})}
-                                    />
-                                </label>
-                            </div>
-                            <label className="field">
-                                API Token Secret (UUID)
-                                <input
-                                    required
-                                    type="password"
-                                    autoComplete="off"
-                                    placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                                    value={pveReq.token_secret}
-                                    onChange={(e) => setPveReq({...pveReq, token_secret: e.target.value})}
-                                />
-                            </label>
-                            <div className="picker-top">
-                                <div className="filter-group">
-                                    <label className="check-row">
-                                        <input
-                                            type="checkbox"
-                                            checked={pveReq.only_running}
-                                            onChange={(e) => setPveReq({...pveReq, only_running: e.target.checked})}
-                                        />
-                                        Machines démarrées uniquement
-                                    </label>
-                                    <label className="check-row">
-                                        <input
-                                            type="checkbox"
-                                            checked={pveReq.insecure_skip_verify}
-                                            onChange={(e) =>
-                                                setPveReq({...pveReq, insecure_skip_verify: e.target.checked})
-                                            }
-                                        />
-                                        Accepter certificat TLS auto-signé (homelab)
-                                    </label>
-                                </div>
-                                <button type="submit" disabled={busy}>
-                                    Scanner le cluster
-                                </button>
-                            </div>
-                        </form>
-
-                        {pveGuests.length > 0 && (
-                            <>
-                                <div className="form-grid-2">
-                                    <label className="field">
-                                        Utilisateur SSH à affecter aux cibles importées
-                                        <input
-                                            value={pveSSHUser}
-                                            onChange={(e) => setPveSSHUser(e.target.value)}
-                                        />
-                                    </label>
-                                    <label className="field">
-                                        Clé privée SSH à affecter
-                                        <input value={pveSSHKey} onChange={(e) => setPveSSHKey(e.target.value)} />
-                                    </label>
-                                </div>
-                                <div className="table-card" style={{maxHeight: '240px', overflowY: 'auto'}}>
-                                    <table>
-                                        <thead>
-                                            <tr>
-                                                <th></th>
-                                                <th>VMID</th>
-                                                <th>Nom</th>
-                                                <th>Type</th>
-                                                <th>Nœud</th>
-                                                <th>Adresse IP / Host</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            {pveGuests.map((g, idx) => (
-                                                <tr key={`${g.node}-${g.vmid}`}>
-                                                    <td>
-                                                        <input
-                                                            type="checkbox"
-                                                            checked={g.selected}
-                                                            onChange={(e) => {
-                                                                const next = [...pveGuests];
-                                                                next[idx] = {...g, selected: e.target.checked};
-                                                                setPveGuests(next);
-                                                            }}
-                                                        />
-                                                    </td>
-                                                    <td className="mono">{g.vmid}</td>
-                                                    <td>
-                                                        <strong>{g.name}</strong>
-                                                    </td>
+                                                    <td>{e.user}</td>
                                                     <td>
                                                         <span
                                                             className={
-                                                                g.kind === 'lxc' ? 'badge badge-lxc' : 'badge badge-vm'
+                                                                e.action.startsWith('upgrade') || e.action === 'reboot'
+                                                                    ? 'pill pill-warn'
+                                                                    : 'pill'
                                                             }
                                                         >
-                                                            {g.kind}
+                                                            {e.action}
                                                         </span>
                                                     </td>
-                                                    <td className="mono muted">{g.node}</td>
+                                                    <td className="host-name">{e.target || '—'}</td>
                                                     <td>
-                                                        <input
-                                                            className="inline-ip-input"
-                                                            placeholder="IP requise"
-                                                            value={g.host}
-                                                            onChange={(e) => {
-                                                                const val = e.target.value;
-                                                                const next = [...pveGuests];
-                                                                next[idx] = {
-                                                                    ...g,
-                                                                    host: val,
-                                                                    selected: Boolean(val.trim()),
-                                                                };
-                                                                setPveGuests(next);
-                                                            }}
-                                                        />
+                                                        {e.success ? (
+                                                            <span className="pill pill-ok">Succès</span>
+                                                        ) : (
+                                                            <span className="pill pill-danger">Échec</span>
+                                                        )}
+                                                    </td>
+                                                    <td className={e.success ? 'mono muted' : 'err-text'}>
+                                                        {e.detail || '—'}
                                                     </td>
                                                 </tr>
                                             ))}
                                         </tbody>
                                     </table>
                                 </div>
-                            </>
-                        )}
-
-                        <div className="modal-actions">
-                            <button type="button" className="secondary" onClick={() => setShowProxmoxModal(false)}>
-                                Fermer
-                            </button>
-                            {pveGuests.length > 0 && (
-                                <button type="button" className="emerald" disabled={busy} onClick={runProxmoxImport}>
-                                    Importer la sélection ({pveGuests.filter((g) => g.selected && g.host.trim()).length})
-                                </button>
                             )}
                         </div>
                     </div>
+                )}
+            </main>
+
+            {/* Non-Intrusive Floating Toast */}
+            {status && (
+                <div className={`toast-floating ${statusTone}`} role="status">
+                    <div className="toast-left">
+                        {busy && <span className="spinner" aria-hidden="true" />}
+                        <span>{status}</span>
+                    </div>
+                    {busy ? (
+                        <button type="button" className="btn btn-danger-ghost btn-sm" onClick={handleCancelOp}>
+                            Annuler
+                        </button>
+                    ) : (
+                        <button
+                            type="button"
+                            className="btn btn-ghost btn-icon"
+                            aria-label="Fermer la notification"
+                            onClick={() => setStatus('')}
+                        >
+                            <IconX />
+                        </button>
+                    )}
                 </div>
             )}
+
+            {/* Slide-Over Target Create / Edit Drawer */}
+            <TargetDrawer
+                open={drawerOpen}
+                editing={editing}
+                busy={busy}
+                form={form}
+                setForm={setForm}
+                tagsInput={tagsInput}
+                setTagsInput={setTagsInput}
+                hasStoredSSHPass={hasStoredSSHPass}
+                hasStoredSudoPass={hasStoredSudoPass}
+                hasStoredKeyPass={hasStoredKeyPass}
+                clearSSHPass={clearSSHPass}
+                setClearSSHPass={setClearSSHPass}
+                clearSudoPass={clearSudoPass}
+                setClearSudoPass={setClearSudoPass}
+                clearKeyPass={clearKeyPass}
+                setClearKeyPass={setClearKeyPass}
+                onClose={() => setDrawerOpen(false)}
+                onSubmit={onSaveTarget}
+            />
+
+            {/* Modals */}
+            <ConfirmModal
+                dialog={confirmDialog}
+                busy={busy}
+                onClose={() => setConfirmDialog(null)}
+                onDelete={executeDelete}
+                onUpgrade={executeUpgrade}
+                onReboot={executeReboot}
+            />
+
+            <HostKeyModal
+                state={hostKeyDialog}
+                onClose={() => setHostKeyDialog(null)}
+                onToggleReplace={(replaceMismatch) =>
+                    setHostKeyDialog((cur) => (cur ? {...cur, replaceMismatch} : null))
+                }
+                onApprove={approveHostKey}
+            />
+
+            <GlobalSettingsModal
+                open={showSettingsModal}
+                busy={busy}
+                settings={globalSettings}
+                setSettings={setGlobalSettings}
+                scanRootsText={scanRootsText}
+                setScanRootsText={setScanRootsText}
+                onOpenHelperGuide={() => {
+                    setShowSettingsModal(false);
+                    openHelperSetupModal();
+                }}
+                onClose={() => setShowSettingsModal(false)}
+                onSubmit={onSaveGlobalSettings}
+            />
+
+            <HelperSetupModal
+                open={showHelperModal}
+                busy={busy}
+                targets={targets}
+                defaultMode={globalSettings.default_mode || 'standard'}
+                defaultPrivateKey={globalSettings.default_private_key || '~/.ssh/id_ed25519'}
+                publicKey={helperPubKey}
+                setPublicKey={setHelperPubKey}
+                installScript={helperScript}
+                proxmoxScript={helperProxmoxScript}
+                deployResults={helperDeployResults}
+                pveDeployResults={pveDeployResults}
+                pveDeployError={pveDeployError}
+                onPickPrivateKey={() => SelectPrivateKeyFile().catch(() => '')}
+                onRunProxmoxSSHDeploy={runProxmoxSSHHelperDeploy}
+                onProbeProxmoxHostKey={openEndpointHostKeyModal}
+                onRunBulkDeploy={runBulkHelperDeploy}
+                onCopyText={copyTextToClipboard}
+                onClose={() => setShowHelperModal(false)}
+            />
+
+            <ProxmoxModal
+                open={showProxmoxModal}
+                busy={busy}
+                pveReq={pveReq}
+                setPveReq={setPveReq}
+                pveSSHUser={pveSSHUser}
+                setPveSSHUser={setPveSSHUser}
+                pveSSHKey={pveSSHKey}
+                setPveSSHKey={setPveSSHKey}
+                pveGuests={pveGuests}
+                setPveGuests={setPveGuests}
+                onClose={() => setShowProxmoxModal(false)}
+                onDiscover={runProxmoxDiscover}
+                onImport={runProxmoxImport}
+            />
         </div>
     );
 }

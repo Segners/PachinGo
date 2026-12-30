@@ -35,6 +35,7 @@ export namespace config {
 	    password_enc?: string;
 	    sudo_password_enc?: string;
 	    jump_host?: string;
+	    mode?: string;
 	    package_manager?: string;
 	    tags?: string[];
 	    enabled?: boolean;
@@ -55,6 +56,7 @@ export namespace config {
 	        this.password_enc = source["password_enc"];
 	        this.sudo_password_enc = source["sudo_password_enc"];
 	        this.jump_host = source["jump_host"];
+	        this.mode = source["mode"];
 	        this.package_manager = source["package_manager"];
 	        this.tags = source["tags"];
 	        this.enabled = source["enabled"];
@@ -107,6 +109,90 @@ export namespace executor {
 	            ? source["updates"].map((u: any) => new patch.Update(u))
 	            : source["updates"];
 	        this.reboot_required = source["reboot_required"];
+	        this.error = source["error"];
+	    }
+	}
+
+	export class DeployHelperRequest {
+	    target_names: string[];
+	    public_key: string;
+	    admin_user: string;
+	    admin_key: string;
+	    admin_pass: string;
+	    switch_mode: boolean;
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.target_names = source["target_names"] ?? [];
+	        this.public_key = source["public_key"] ?? "";
+	        this.admin_user = source["admin_user"] ?? "";
+	        this.admin_key = source["admin_key"] ?? "";
+	        this.admin_pass = source["admin_pass"] ?? "";
+	        this.switch_mode = source["switch_mode"] !== false;
+	    }
+	}
+
+	export class DeployHelperResult {
+	    name: string;
+	    host: string;
+	    arch?: string;
+	    success: boolean;
+	    detail?: string;
+	    error?: string;
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"] ?? "";
+	        this.host = source["host"] ?? "";
+	        this.arch = source["arch"];
+	        this.success = Boolean(source["success"]);
+	        this.detail = source["detail"];
+	        this.error = source["error"];
+	    }
+	}
+
+	export class ProxmoxDeployRequest {
+	    proxmox_host: string;
+	    proxmox_port: number;
+	    proxmox_user: string;
+	    proxmox_pass: string;
+	    proxmox_key: string;
+	    proxmox_key_pass: string;
+	    public_key: string;
+	    exclude_vmids: string;
+	    switch_mode: boolean;
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.proxmox_host = source["proxmox_host"] ?? "";
+	        this.proxmox_port = source["proxmox_port"] ?? 22;
+	        this.proxmox_user = source["proxmox_user"] ?? "root";
+	        this.proxmox_pass = source["proxmox_pass"] ?? "";
+	        this.proxmox_key = source["proxmox_key"] ?? "";
+	        this.proxmox_key_pass = source["proxmox_key_pass"] ?? "";
+	        this.public_key = source["public_key"] ?? "";
+	        this.exclude_vmids = source["exclude_vmids"] ?? "";
+	        this.switch_mode = source["switch_mode"] !== false;
+	    }
+	}
+
+	export class ProxmoxLXCDeployResult {
+	    vmid: number;
+	    name: string;
+	    ips?: string[];
+	    arch?: string;
+	    success: boolean;
+	    detail?: string;
+	    error?: string;
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.vmid = source["vmid"] ?? 0;
+	        this.name = source["name"] ?? "";
+	        this.ips = source["ips"] ?? [];
+	        this.arch = source["arch"];
+	        this.success = Boolean(source["success"]);
+	        this.detail = source["detail"];
 	        this.error = source["error"];
 	    }
 	}
@@ -189,6 +275,7 @@ export namespace main {
 	    jump_host: string;
 	    jump_user: string;
 	    jump_private_key: string;
+	    default_mode: string;
 	    scan_roots: string[];
 
 	    constructor(source: any = {}) {
@@ -203,6 +290,7 @@ export namespace main {
 	        this.jump_host = source["jump_host"] ?? "";
 	        this.jump_user = source["jump_user"] ?? "";
 	        this.jump_private_key = source["jump_private_key"] ?? "";
+	        this.default_mode = source["default_mode"] ?? "standard";
 	        this.scan_roots = source["scan_roots"] ?? [];
 	    }
 	}

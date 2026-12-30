@@ -70,6 +70,31 @@ if (-not (Test-Path $exePath)) {
 
 Write-Host "==> Binaire genere : $exePath" -ForegroundColor Green
 
+# Cross-compile static Linux pachingo-helper binaries next to PachinGo.exe & in repo bin/
+$outBinDir = Split-Path -Parent $exePath
+$repoBinDir = Join-Path $repoRoot "bin"
+New-Item -ItemType Directory -Path $repoBinDir -Force | Out-Null
+Push-Location $repoRoot
+try {
+    foreach ($arch in @("amd64", "arm64")) {
+        $helperName = "pachingo-helper-linux-$arch"
+        $repoHelper = Join-Path $repoBinDir $helperName
+        $exeHelper  = Join-Path $outBinDir $helperName
+        $env:CGO_ENABLED = "0"
+        $env:GOOS = "linux"
+        $env:GOARCH = $arch
+        go build -trimpath -ldflags "-s -w" -o $repoHelper .\cmd\pachingo-helper
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $repoHelper)) {
+            Copy-Item -Path $repoHelper -Destination $exeHelper -Force
+        }
+    }
+} finally {
+    Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
+    Remove-Item Env:GOOS -ErrorAction SilentlyContinue
+    Remove-Item Env:GOARCH -ErrorAction SilentlyContinue
+    Pop-Location
+}
+
 if (-not $NoShortcut) {
     # Copy multi-res icon into build\bin with a fresh filename to bust Windows Explorer's icon cache
     $freshIconPath = Join-Path (Split-Path -Parent $exePath) "PachinGo-v2.ico"

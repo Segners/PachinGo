@@ -329,7 +329,16 @@ func buildAuth(t config.Target, cfg *config.Config) ([]ssh.AuthMethod, io.Closer
 			return nil, nil, "", fmt.Errorf("decrypt password: %w", err)
 		}
 		pwSecret = pw
-		methods = append(methods, ssh.Password(pw))
+		methods = append(methods,
+			ssh.Password(pw),
+			ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
+				answers := make([]string, len(questions))
+				for i := range questions {
+					answers[i] = pw
+				}
+				return answers, nil
+			}),
+		)
 	}
 
 	if len(methods) == 0 {
@@ -449,6 +458,41 @@ func (c *Client) Close() error {
 // Run executes a remote command and returns combined stdout+stderr.
 func (c *Client) Run(ctx context.Context, command string) (string, error) {
 	return c.RunWithStdin(ctx, command, nil)
+}
+
+// UploadStream executes a remote command while streaming raw binary data over stdin WITHOUT allocating a PTY
+// (preserving 8-bit binary integrity without TTY line-discipline mangling).
+func (c *Client) UploadStream(ctx context.Context, command string, r io.Reader) (string, error) {
+	timeout := c.cfg.SSH.CommandTimeout.Std()
+	if timeout == 0 {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	session, err := c.client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = session.Close() }()
+
+	session.Stdin = r
+	out := safeBuffer{limit: maxOutputBytes}
+	session.Stdout = &out
+	session.Stderr = &out
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- session.Run(command)
+	}()
+
+	select {
+	case <-ctx.Done():
+		_ = session.Signal(ssh.SIGKILL)
+		return c.sanitize(out.String()), ctx.Err()
+	case err := <-errCh:
+		return c.sanitize(out.String()), err
+	}
 }
 
 // RunWithStdin executes a remote command, optionally feeding stdin (e.g. sudo -S).

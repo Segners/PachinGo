@@ -28,10 +28,27 @@ builds:
       - -X main.commit={{.Commit}}
       - -X main.date={{.Date}}
 
+  - id: pachingo-helper
+    main: ./cmd/pachingo-helper
+    binary: pachingo-helper
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X main.version={{.Version}}
+
 archives:
   - id: cli-archive
     ids:
       - pachingo-cli
+      - pachingo-helper
     formats:
       - tar.gz
     format_overrides:

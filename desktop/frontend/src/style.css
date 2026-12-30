@@ -8,16 +8,15 @@
 }
 
 html {
-    background-color: #eef3f9;
-    color: #0b1f3a;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
 }
 
 body {
     margin: 0;
-    color: #0b1f3a;
-    font-family: "Segoe UI Variable Text", "Segoe UI", "Nunito", system-ui, -apple-system, sans-serif;
+    font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "Nunito", system-ui, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
 #root {

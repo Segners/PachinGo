@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/Segners/PachinGo/internal/config"
+	"github.com/Segners/PachinGo/internal/helper"
 	"github.com/Segners/PachinGo/internal/patch"
 	"github.com/Segners/PachinGo/internal/sshx"
 )
@@ -33,6 +34,33 @@ type HostInventory struct {
 	Error string `json:"error,omitempty"`
 }
 
+func scanHostViaHelper(ctx context.Context, cfg *config.Config, t config.Target, client *sshx.Client, inv *HostInventory) {
+	useSudo := !strings.EqualFold(cfg.EffectiveUser(t), "root")
+	cmd := helper.BuildRemoteCommand(useSudo, helper.Invocation{
+		Verb:  helper.VerbInventory,
+		Roots: cfg.ScanRoots,
+	})
+	out, _ := client.Run(ctx, cmd)
+	resp, err := helper.ExtractResponse(out)
+	if err != nil {
+		inv.Error = err.Error()
+		return
+	}
+	if resp.OS != "" {
+		inv.OS = resp.OS
+	}
+	techs := make([]Tech, 0, len(resp.Techs))
+	for _, it := range resp.Techs {
+		techs = append(techs, Tech{
+			Name:    it.Name,
+			Version: it.Version,
+			Source:  it.Source,
+			Path:    it.Path,
+		})
+	}
+	inv.Techs = dedupeTechs(techs)
+}
+
 // ScanHost connects and detects Angular, React, Flask, Django, Blazor/.NET.
 func ScanHost(ctx context.Context, cfg *config.Config, t config.Target) HostInventory {
 	inv := HostInventory{
@@ -48,7 +76,17 @@ func ScanHost(ctx context.Context, cfg *config.Config, t config.Target) HostInve
 	}
 	defer func() { _ = client.Close() }()
 
-	if mgr, err := patch.New(ctx, client); err == nil {
+	if cfg.EffectiveMode(t) == config.ModeHelper {
+		scanHostViaHelper(ctx, cfg, t, client, &inv)
+		return inv
+	}
+
+	mgr, mgrErr := patch.New(ctx, client)
+	if mgrErr != nil && helper.IsHelperInterceptOutput(mgrErr.Error()) {
+		scanHostViaHelper(ctx, cfg, t, client, &inv)
+		return inv
+	}
+	if mgrErr == nil {
 		inv.OS = mgr.OSPrettyName(ctx)
 	}
 

@@ -31,8 +31,8 @@ func main() {
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
-		// Fond clair aligné sur le logo (marine / cyan).
-		BackgroundColour: &options.RGBA{R: 241, G: 245, B: 250, A: 1},
+		// Fond neutre épuré aligné sur le canevas principal.
+		BackgroundColour: &options.RGBA{R: 255, G: 255, B: 255, A: 1},
 		OnStartup:        app.startup,
 		// Windows : l'icône de l'exe vient de build/windows/icon.ico (généré depuis le logo).
 		Windows: &windows.Options{

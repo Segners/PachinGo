@@ -22,6 +22,14 @@ export function DeleteTarget(arg1) {
   return window['go']['main']['App']['DeleteTarget'](arg1);
 }
 
+export function DeployHelper(arg1) {
+  return window['go']['main']['App']['DeployHelper'](arg1);
+}
+
+export function DeployHelperViaProxmox(arg1) {
+  return window['go']['main']['App']['DeployHelperViaProxmox'](arg1);
+}
+
 export function DiscoverProxmox(arg1) {
   return window['go']['main']['App']['DiscoverProxmox'](arg1);
 }
@@ -42,12 +50,24 @@ export function GetConfigPath() {
   return window['go']['main']['App']['GetConfigPath']();
 }
 
+export function GetDefaultPublicKey() {
+  return window['go']['main']['App']['GetDefaultPublicKey']();
+}
+
 export function GetExportsDir() {
   return window['go']['main']['App']['GetExportsDir']();
 }
 
 export function GetGlobalSettings() {
   return window['go']['main']['App']['GetGlobalSettings']();
+}
+
+export function GetHelperInstallScript(arg1) {
+  return window['go']['main']['App']['GetHelperInstallScript'](arg1);
+}
+
+export function GetProxmoxHelperScript(arg1) {
+  return window['go']['main']['App']['GetProxmoxHelperScript'](arg1);
 }
 
 export function ImportProxmoxTargets(arg1, arg2, arg3) {
@@ -60,6 +80,10 @@ export function ListTargets() {
 
 export function OpenPath(arg1) {
   return window['go']['main']['App']['OpenPath'](arg1);
+}
+
+export function ProbeEndpointHostKey(arg1, arg2) {
+  return window['go']['main']['App']['ProbeEndpointHostKey'](arg1, arg2);
 }
 
 export function ProbeTargetHostKey(arg1) {
@@ -82,8 +106,16 @@ export function SelectConfigFile() {
   return window['go']['main']['App']['SelectConfigFile']();
 }
 
+export function SelectPrivateKeyFile() {
+  return window['go']['main']['App']['SelectPrivateKeyFile']();
+}
+
 export function SetConfigPath(arg1) {
   return window['go']['main']['App']['SetConfigPath'](arg1);
+}
+
+export function TrustEndpointHostKey(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['TrustEndpointHostKey'](arg1, arg2, arg3, arg4);
 }
 
 export function TrustTargetHostKey(arg1, arg2, arg3) {

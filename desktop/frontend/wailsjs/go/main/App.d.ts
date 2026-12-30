@@ -18,6 +18,10 @@ export function CheckUpdates(arg1:Array<string>):Promise<Array<executor.HostResu
 
 export function DeleteTarget(arg1:string):Promise<void>;
 
+export function DeployHelper(arg1:executor.DeployHelperRequest):Promise<Array<executor.DeployHelperResult>>;
+
+export function DeployHelperViaProxmox(arg1:executor.ProxmoxDeployRequest):Promise<Array<executor.ProxmoxLXCDeployResult>>;
+
 export function DiscoverProxmox(arg1:proxmox.DiscoverRequest):Promise<Array<proxmox.Guest>>;
 
 export function ExportExcel(arg1:boolean):Promise<string>;
@@ -28,15 +32,23 @@ export function GetAuditTail(arg1:number):Promise<Array<audit.Event>>;
 
 export function GetConfigPath():Promise<string>;
 
+export function GetDefaultPublicKey():Promise<string>;
+
 export function GetExportsDir():Promise<string>;
 
 export function GetGlobalSettings():Promise<main.GlobalSettings>;
+
+export function GetHelperInstallScript(arg1:string):Promise<string>;
+
+export function GetProxmoxHelperScript(arg1:string):Promise<string>;
 
 export function ImportProxmoxTargets(arg1:Array<proxmox.Guest>,arg2:string,arg3:string):Promise<number>;
 
 export function ListTargets():Promise<Array<config.Target>>;
 
 export function OpenPath(arg1:string):Promise<void>;
+
+export function ProbeEndpointHostKey(arg1:string,arg2:number):Promise<sshx.HostKeyInfo>;
 
 export function ProbeTargetHostKey(arg1:string):Promise<sshx.HostKeyInfo>;
 
@@ -48,7 +60,11 @@ export function ScanInventory(arg1:Array<string>):Promise<Array<inventory.HostIn
 
 export function SelectConfigFile():Promise<string>;
 
+export function SelectPrivateKeyFile():Promise<string>;
+
 export function SetConfigPath(arg1:string):Promise<void>;
+
+export function TrustEndpointHostKey(arg1:string,arg2:number,arg3:string,arg4:boolean):Promise<sshx.HostKeyInfo>;
 
 export function TrustTargetHostKey(arg1:string,arg2:string,arg3:boolean):Promise<sshx.HostKeyInfo>;
 
