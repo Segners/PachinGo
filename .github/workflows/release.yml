@@ -129,6 +129,14 @@ jobs:
           New-Item -ItemType Directory -Path "release-assets/portable" -Force | Out-Null
           Copy-Item "desktop/build/bin/PachinGo.exe" "release-assets/portable/PachinGo.exe"
           Copy-Item "README.md", "LICENSE", "configs/config.example.yml" "release-assets/portable/"
+          foreach ($arch in @("amd64", "arm64")) {
+            $env:CGO_ENABLED = "0"
+            $env:GOOS = "linux"
+            $env:GOARCH = $arch
+            go build -trimpath -ldflags "-s -w -X main.version=$tag" -o "release-assets/portable/pachingo-helper-linux-$arch" ./cmd/pachingo-helper
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Remove-Item Env:CGO_ENABLED, Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
 
           $zipPath = "release-assets/PachinGo_${tag}_windows_amd64_desktop.zip"
           Compress-Archive -Path "release-assets/portable/*" -DestinationPath $zipPath -Force
@@ -217,6 +225,8 @@ jobs:
           fi
           mkdir -p release-assets/linux-desktop
           (cd desktop && go build -trimpath -tags "desktop,production,webkit2_41" -ldflags "-s -w" -o ../release-assets/linux-desktop/PachinGo .)
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" -o release-assets/linux-desktop/pachingo-helper-linux-amd64 ./cmd/pachingo-helper
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=${TAG}" -o release-assets/linux-desktop/pachingo-helper-linux-arm64 ./cmd/pachingo-helper
           cp README.md LICENSE configs/config.example.yml release-assets/linux-desktop/
           tar -czf "release-assets/PachinGo_${TAG}_linux_amd64_desktop.tar.gz" -C release-assets/linux-desktop .
           (cd release-assets && sha256sum "PachinGo_${TAG}_linux_amd64_desktop.tar.gz" > "PachinGo_${TAG}_linux_amd64_desktop.sha256")

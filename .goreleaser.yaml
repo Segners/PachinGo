@@ -48,7 +48,6 @@ archives:
   - id: cli-archive
     ids:
       - pachingo-cli
-      - pachingo-helper
     formats:
       - tar.gz
     format_overrides:
@@ -60,6 +59,15 @@ archives:
       - LICENSE
       - README.md
       - configs/config.example.yml
+      - scripts/install-helper.sh
+      - scripts/proxmox-deploy-lxc.sh
+
+  - id: helper-binary
+    ids:
+      - pachingo-helper
+    formats:
+      - binary
+    name_template: "pachingo-helper-{{ .Os }}-{{ .Arch }}"
 
 checksum:
   name_template: "checksums.txt"
